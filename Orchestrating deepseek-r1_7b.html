@@ -1,0 +1,189 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<title>Orchestrating deepseek-r1:7b</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
+<style>
+/* Layout: one reading column (~68ch prose) that widens to 1040px for tables and the chart. */
+:root {
+  --bg: #f7f8f9; --surface: #ffffff; --fg: #15181d; --muted: #59606c; --line: #dfe3e8;
+  --accent: #2a78d6; --accent-ink: #1d5fae; --accent-wash: #e8f1fc; --bar-neutral: #b4bcc8;
+  --good: #1a7f4b; --code-bg: #eef1f4;
+  --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #121417; --surface: #1a1d21; --fg: #e9ebee; --muted: #a2a9b4; --line: #2c3138;
+    --accent: #3987e5; --accent-ink: #8cbcf3; --accent-wash: #16263a; --bar-neutral: #4d5560;
+    --good: #4cc38a; --code-bg: #20242a; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #121417; --surface: #1a1d21; --fg: #e9ebee; --muted: #a2a9b4; --line: #2c3138;
+  --accent: #3987e5; --accent-ink: #8cbcf3; --accent-wash: #16263a; --bar-neutral: #4d5560;
+  --good: #4cc38a; --code-bg: #20242a; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body { background: var(--bg); color: var(--fg); font: 16px/1.6 var(--sans); padding-inline: 16px; padding-block: 0 64px; }
+main { max-width: 1040px; margin: 0 auto; display: flex; flex-direction: column; gap: 44px; }
+header { padding-block: 44px 8px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 10px; }
+.eyebrow { font: 500 12px/1.4 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--accent-ink); }
+h1 { font-size: clamp(30px, 5vw, 44px); line-height: 1.12; margin: 0; letter-spacing: -.01em; text-wrap: balance; font-weight: 700; }
+h2 { font-size: 22px; margin: 0; text-wrap: balance; font-weight: 600; }
+h3 { font-size: 16px; margin: 0; font-weight: 600; }
+p, li { max-width: 68ch; }
+p { margin: 0; }
+.lede { font-size: 18px; color: var(--muted); max-width: 70ch; }
+section { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.muted { color: var(--muted); }
+.meta { font: 13px/1.5 var(--mono); color: var(--muted); }
+ul { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column; gap: 6px; }
+.takeaways { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+.takeaways li { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; max-width: none; display: flex; flex-direction: column; gap: 4px; }
+.takeaways b { font-size: 15px; }
+.takeaways span { font-size: 14px; color: var(--muted); }
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--line); vertical-align: top; }
+thead th { font: 500 12px/1.4 var(--mono); letter-spacing: .04em; text-transform: uppercase; color: var(--muted); background: var(--surface); white-space: nowrap; }
+tbody tr:last-child th, tbody tr:last-child td { border-bottom: 0; }
+td { font-variant-numeric: tabular-nums; }
+.num td { font-family: var(--mono); font-size: 12.5px; }
+.em { font-weight: 600; color: var(--accent-ink); }
+.verdict { font: 500 12px/1 var(--mono); padding: 4px 7px; border-radius: 4px; white-space: nowrap; display: inline-block; }
+.v-yes { background: var(--accent-wash); color: var(--accent-ink); }
+.v-no { background: var(--code-bg); color: var(--muted); }
+figure { margin: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 16px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+figcaption { font-size: 14px; color: var(--muted); }
+.bars { display: flex; flex-direction: column; gap: 10px; --val: 44px; }
+.brow, .baxis { display: grid; grid-template-columns: minmax(0, 300px) minmax(0, 1fr); align-items: center; gap: 14px; }
+.blabel { font-size: 14px; text-align: right; }
+.btrack { position: relative; display: flex; align-items: center; gap: 8px; height: 24px; padding-right: var(--val);
+  background-image: repeating-linear-gradient(to right, var(--line) 0 1px, transparent 1px calc((100% - var(--val)) / 4)); background-size: calc(100% - var(--val)) 100%; background-repeat: no-repeat; }
+.bfill { height: 22px; width: calc((100% - 0px) * var(--f)); max-width: 100%; background: var(--bar-neutral); border-radius: 0 4px 4px 0; flex: none; }
+.brow .btrack { padding-right: 0; }
+.brow .bfill { width: calc((100% - var(--val)) * var(--f)); }
+.brow.chosen .bfill { background: var(--accent); }
+.bval { font: 600 13px var(--mono); flex: none; }
+.brow:hover .bfill, .brow:focus .bfill { filter: brightness(1.08); }
+.brow:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 4px; }
+.bticks { position: relative; height: 16px; margin-right: var(--val); font: 11px var(--mono); color: var(--muted); }
+.bticks span { position: absolute; left: calc(var(--t) * 100%); transform: translateX(-50%); }
+@media (max-width: 640px) {
+  .brow, .baxis { grid-template-columns: 1fr; gap: 4px; }
+  .blabel { text-align: left; }
+  .baxis .blabel { display: none; }
+}
+.num td:last-child, .num td:nth-last-child(2) { min-width: 150px; white-space: normal; font-family: var(--sans); }
+pre { margin: 0; background: var(--code-bg); border-radius: 6px; padding: 14px 16px; overflow-x: auto; font: 13px/1.55 var(--mono); }
+code { font-family: var(--mono); font-size: .92em; }
+.callout { border-left: 3px solid var(--accent); background: var(--surface); padding: 12px 16px; border-radius: 0 6px 6px 0; display: flex; flex-direction: column; gap: 6px; }
+a { color: var(--accent-ink); }
+a:focus-visible, .chart .bar:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+<main>
+<header>
+  <div class="eyebrow">Interim report · run <code>main</code> · 2026-10-13 15:32</div>
+  <h1>Orchestrating deepseek-r1:7b</h1>
+  <p class="lede">A test-time-compute orchestrator that makes a 7B open reasoning model run efficiently on a 12&nbsp;GB laptop GPU and spend extra inference only where a reliable signal exists: agreement between samples, execution against tests, or an exact checker.</p>
+  <p class="meta">deepseek-r1:7b (DeepSeek-R1-Distill-Qwen-7B, Q4_K_M) · llama.cpp llama-server · RTX 4080 Laptop 12&nbsp;GB · 79 graded benchmark items in this run</p>
+</header>
+
+<section aria-labelledby="glance">
+  <h2 id="glance">At a glance</h2>
+  <ul class="takeaways">
+    <li><b>8× serving throughput</b><span>llama.cpp built for this GPU, 12 slots × 16k context, a q8_0 KV cache and a cheap sampler chain took aggregate decoding from 77 tok/s (stock Ollama) to 613, with no sudo. Speculative decoding gives a single chat user 116 tok/s.</span></li>
+    <li><b>Sampling + selection is the lever</b><span>Across the five research reports, every validated gain for this model comes from parallel samples plus a cheap selector: votes, execution, exact checks.</span></li>
+    <li><b>Long-CoT models don't need ToT</b><span>Pilot: the model alone solved 5/6 Game-of-24 puzzles, Tree of Thoughts 4/6 with 20–40 calls each. Sampling until an exact check passes beats tree search.</span></li>
+    <li><b>Tools need a nudge</b><span>R1-7B ignores JSON tool calls. A hint injected into its thinking plus code-as-action turned a hallucinated answer into the exact one.</span></li>
+  </ul>
+</section>
+
+<section aria-labelledby="serving">
+  <h2 id="serving">Serving efficiently on 12&nbsp;GB</h2>
+  <p>Context length is the first problem. Stock Ollama defaults to 4k on GPUs under 24&nbsp;GB, while this model's reasoning averages about 4k tokens on MATH-500 and 13–15k on AIME, and the server silently drops the middle of an overflowing trace. Each slot now gets 16k, context shift is off, and generation lengths are sized to the window. The second problem is memory: the KV cache costs about 30&nbsp;KiB per token at q8_0, and weights plus cache must stay on the GPU. The third, found during the move to llama.cpp, is the sampler: without a top-k it sorts all 152k vocabulary entries on every token, which costs 20% of throughput. The fourth is slot placement. llama.cpp batches only contiguous busy slots, and a used server scatters requests that share a prompt, so 4 parallel samples decoded at 80 tok/s. A small server patch that fills the lowest free slot brings that to 280.</p>
+  <figure>
+    <div class="bars" role="img" aria-label="Aggregate decoding throughput by serving configuration, tokens per second: Stock Ollama 0.12.3 77; Ollama 0.12.3, 8 slots × 16k 29; Ollama 0.40.3, 8 slots × 16k, q8_0 KV 393; llama.cpp, 8 slots × 16k, q8_0 KV 398; llama.cpp, 12 slots × 16k, q8_0 KV 613"><div class="brow" tabindex="0" title="Stock Ollama 0.12.3 (1 slot, 4k ctx, flash-attn off): 77 tok/s (1 stream)"><span class="blabel">Stock Ollama 0.12.3</span><span class="btrack"><span class="bfill" style="--f:0.1100"></span><span class="bval">77</span></span></div><div class="brow" tabindex="0" title="Ollama 0.12.3, 8 slots × 16k (KV spilled to CPU: 6/29 layers on GPU): 29 tok/s (8 streams)"><span class="blabel">Ollama 0.12.3, 8 slots × 16k</span><span class="btrack"><span class="bfill" style="--f:0.0414"></span><span class="bval">29</span></span></div><div class="brow" tabindex="0" title="Ollama 0.40.3, 8 slots × 16k, q8_0 KV (previous backend): 393 tok/s (8 streams)"><span class="blabel">Ollama 0.40.3, 8 slots × 16k, q8_0 KV</span><span class="btrack"><span class="bfill" style="--f:0.5614"></span><span class="bval">393</span></span></div><div class="brow" tabindex="0" title="llama.cpp, 8 slots × 16k, q8_0 KV (top-k 50, HF sampler order): 398 tok/s (8 streams)"><span class="blabel">llama.cpp, 8 slots × 16k, q8_0 KV</span><span class="btrack"><span class="bfill" style="--f:0.5686"></span><span class="bval">398</span></span></div><div class="brow chosen" tabindex="0" title="llama.cpp, 12 slots × 16k, q8_0 KV (chosen): 613 tok/s (12 streams)"><span class="blabel">llama.cpp, 12 slots × 16k, q8_0 KV</span><span class="btrack"><span class="bfill" style="--f:0.8757"></span><span class="bval">613</span></span></div><div class="baxis" aria-hidden="true"><span class="blabel"></span><span class="bticks"><span style="--t:0.00">0</span><span style="--t:0.14">100</span><span style="--t:0.29">200</span><span style="--t:0.43">300</span><span style="--t:0.57">400</span><span style="--t:0.71">500</span><span style="--t:0.86">600</span><span style="--t:1.00">700</span></span></div></div>
+    <figcaption>Aggregate decoding throughput, tokens per second, 800-token generations (scripts/bench_throughput.py). On long traces attention cost grows: the chosen configuration sustains 491 tok/s on 4000-token generations.</figcaption>
+  </figure>
+  <div class="table-wrap"><table class="num">
+    <thead><tr><th scope="col">Configuration</th><th scope="col">Tok/s</th><th scope="col">Load</th></tr></thead>
+    <tbody><tr><th scope="row">Stock Ollama 0.12.3 (1 slot, 4k ctx, flash-attn off)</th><td>77</td><td>1 stream</td></tr><tr><th scope="row">Ollama 0.12.3, 8 slots × 16k (KV spilled to CPU: 6/29 layers on GPU)</th><td>29</td><td>8 streams</td></tr><tr><th scope="row">Ollama 0.40.3, 8 slots × 16k, q8_0 KV (previous backend)</th><td>393</td><td>8 streams</td></tr><tr><th scope="row">llama.cpp, 8 slots × 16k, q8_0 KV (top-k 50, HF sampler order)</th><td>398</td><td>8 streams</td></tr><tr><th scope="row">llama.cpp, 12 slots × 16k, q8_0 KV (chosen)</th><td>613</td><td>12 streams</td></tr></tbody>
+  </table></div>
+</section>
+
+<section aria-labelledby="results">
+  <h2 id="results">Benchmark results so far</h2>
+  <p>Every strategy sees the same seeded items, and sample <i>i</i> of every strategy is the same seed-<i>i</i> draw, so comparisons are paired. The orchestrator column is <code>auto</code>. For math and multiple choice it is adaptive voting: stop at 3-of-4 agreement, otherwise up to 8 samples. For code it is 4 candidates checked against the visible tests only, with repair and behavioural selection.</p>
+  <div class="table-wrap"><table class="num">
+    <thead><tr><th scope="col">Benchmark</th><th scope="col">n</th><th scope="col">1 sample</th><th scope="col">pass@1 (mean of 4)</th><th scope="col">maj@4</th><th scope="col">Orchestrator (95% CI)</th><th scope="col">Δ paired</th><th scope="col">Tokens/item</th><th scope="col">R1-7B published</th><th scope="col">Frontier</th></tr></thead>
+    <tbody><tr><th scope="row">GSM8K-Platinum ‡</th><td>80</td><td>98.8</td><td>96.6</td><td>98.8</td><td class="em">98.8 <span class="muted">(93.3–99.8)</span></td><td>+0.0 pts <span class="muted">vs maj@4, p=1.00</span></td><td>1.6k → 5.4k</td><td>≈91 (GSM8K)</td><td class="muted">≈99.8 (Claude 3.7 Sonnet thinking)</td></tr>
+<tr><th scope="row">MATH-500 ‡</th><td>80</td><td>90.0</td><td>90.3</td><td>92.5</td><td class="em">93.8 <span class="muted">(86.2–97.3)</span></td><td>+1.2 pts <span class="muted">vs maj@4, p=1.00</span></td><td>3.2k → 15.2k</td><td>92.8</td><td class="muted">99.4 (GPT-5 high)</td></tr>
+<tr><th scope="row">HumanEval+ ‡</th><td>82</td><td>80.5</td><td>85.7</td><td>—</td><td class="em">87.8 <span class="muted">(79.0–93.2)</span></td><td>+7.3 pts <span class="muted">vs 1 sample, p=0.03</span></td><td>3.5k → 18.0k</td><td>83.7</td><td class="muted">89.0 (o1-preview, EvalPlus board)</td></tr></tbody>
+  </table></div>
+  <div class="callout">
+    <h3>Still running</h3>
+    <ul><li>MATH-500: orchestrator 51/51 so far, baselines not yet run</li><li>MMLU-Pro: orchestrator 22/28 so far, baselines not yet run</li></ul>
+    <p class="muted">‡ From the earlier run on Ollama 0.40.3: same weights and harness, until the llama.cpp run reaches that benchmark. The full plan covers MATH-500, AIME 2025 and 2026, MMLU-Pro, MBPP+, Game of 24, GPQA-Diamond once access is granted, and ablations of least-to-most, verify-and-refine, program cross-checks, Tree of Thoughts and the tool agent. Published R1-7B numbers are BF16 with up to 32k tokens; these runs use the 4-bit GGUF capped at 14k tokens.</p>
+  </div>
+  <h3>Stratified subsets, reweighted to the full benchmark</h3>
+  <p>The MATH-500 subset holds 16 problems per difficulty level and the MMLU-Pro subset 4 per category, which over-weights the small strata (the full MATH-500 has 43 level-1 but 134 level-5 problems). Reweighted to the full set's mix (bold), these numbers are comparable with published full-set results.</p>
+  <div class="table-wrap"><table class="num">
+    <thead><tr><th scope="col">Benchmark</th><th scope="col">Stratified by</th><th scope="col">n</th><th scope="col">1 sample</th><th scope="col">pass@1 (mean of 4)</th><th scope="col">Majority of 4</th><th scope="col">Orchestrator</th></tr></thead>
+    <tbody><tr><th scope="row">MATH-500 ‡</th><td>level</td><td>80</td><td>90.0 → <b>88.2</b></td><td>90.3 → <b>88.5</b></td><td>92.5 → <b>91.2</b></td><td>93.8 → <b>92.9</b></td></tr></tbody>
+  </table></div>
+  <h3>Backend cross-check</h3>
+  <p>Same items, same orchestrator, same weights, with Ollama 0.40.3 as the server before and llama.cpp now. Accuracy should agree within sampling noise. The llama.cpp run also samples in the reference order (temperature before top-p), and includes two fixes found by the audit: answers given in several boxes, and test-input probes that broke on comments.</p>
+  <div class="table-wrap"><table class="num">
+    <thead><tr><th scope="col">Benchmark</th><th scope="col">n</th><th scope="col">Ollama</th><th scope="col">llama.cpp</th><th scope="col">Tokens/item, Ollama</th><th scope="col">Tokens/item, llama.cpp</th></tr></thead>
+    <tbody><tr><th scope="row">MATH-500</th><td>51</td><td>98.0</td><td>100.0</td><td>8.1k</td><td>8.0k</td></tr>
+<tr><th scope="row">MMLU-Pro</th><td>28</td><td>75.0</td><td>78.6</td><td>11.0k</td><td>11.0k</td></tr></tbody>
+  </table></div>
+</section>
+
+<section aria-labelledby="evidence">
+  <h2 id="evidence">What works for a 7B reasoning model</h2>
+  <p>Distilled from five deep-research reports, about 34k words with roughly 500 primary sources, in <code>docs/research/</code>.</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th scope="col">Technique</th><th scope="col">Verdict</th><th scope="col">Evidence</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Adaptive self-consistency, shortest-chain ties</th><td><span class="verdict v-yes">default</span></td><td>DeepSeek card: AIME24 55.5 → 83.3 with a 64-sample vote. Shortest of several chains 76.7 vs longest 26.7. Early stopping saves 34–80% of samples.</td></tr>
+      <tr><th scope="row">Execution-grounded code selection + repair</th><td><span class="verdict v-yes">default</span></td><td>S* on this model: LiveCodeBench 48.4 → 73.2. Counterexamples help, critique does not.</td></tr>
+      <tr><th scope="row">Sample until an exact checker passes</th><td><span class="verdict v-yes">default</span></td><td>pass@k is far above maj@k for this model (AIME25 63.3 vs 51.9 at k≈8–10). A checker recovers the difference.</td></tr>
+      <tr><th scope="row">Confidence-weighted voting (DeepConf)</th><td><span class="verdict v-no">measured</span></td><td>+5 AIME on an 8B distill, −4 on Qwen3-8B. Logprobs cost 28% throughput here at 12 streams, so they are recorded on math only.</td></tr>
+      <tr><th scope="row">Tree of Thoughts, MCTS, PRM search</th><td><span class="verdict v-no">ablation</span></td><td>10–20× cost; matched, never beat, voting on this model. DeepSeek lists PRM and MCTS among failed attempts.</td></tr>
+      <tr><th scope="row">Least-to-most planner</th><td><span class="verdict v-no">ablation</span></td><td>No study shows gains for long-CoT models; few-shot exemplars degrade R1.</td></tr>
+      <tr><th scope="row">Self-refine without external feedback</th><td><span class="verdict v-no">ablation</span></td><td>Can flip right answers to wrong (GSM8K 62.0 → 36.5 in Huang et al. 2023).</td></tr>
+      <tr><th scope="row">Debate, Mixture-of-Agents</th><td><span class="verdict v-no">not built</span></td><td>Below single-model voting for small models, at 3.4× the tokens.</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section aria-labelledby="learned">
+  <h2 id="learned">What building it taught us</h2>
+  <ul>
+    <li><b>Overthinking is the main cost.</b> 2,855 tokens for 17×23+4, and HumanEval candidates run 5–9k thinking tokens. Adaptive stopping, cancelling stragglers once a vote is settled, and budget forcing are efficiency features as much as accuracy ones.</li>
+    <li><b>Short or confident is not always right.</b> On GSM8K-Platinum, in all 6 items where some sample was wrong, the wrong sample was both the shortest and the most confident trace (for example a 711-token "6" against correct 1.2–2.7k-token "3"s). Length- and confidence-based selectors scored 92.5% against 98.8% for plain majority voting. Published work finds the opposite on hard contests like AIME, so those selectors stay measured ablations and majority voting stays the default.</li>
+    <li><b>Budget forcing rescues cut-off traces.</b> When the token cap hits mid-thought, the trace is re-entered in raw mode with <code>&lt;/think&gt;</code> and a cue, so the model commits to an answer instead of scoring zero.</li>
+    <li><b>The model won't search either.</b> With web tools it answered "0.40" from memory three times for "which Ollama release added logprobs". Retrieval-first answering gave the correct v0.12.11 with sources, so the router retrieves first for factual questions.</li>
+    <li><b>Benchmark data has bugs too.</b> HumanEval/32's hidden test fails its own reference solution. Two docstring examples contradict their solutions. doctest glues the closing quotes onto the last example, which would have made every candidate fail its last visible test.</li>
+    <li><b>Sandboxing is environment-sensitive.</b> bubblewrap only works here because the IDE's AppArmor profile grants user namespaces, so the sandbox probes it functionally and falls back to Docker.</li>
+  </ul>
+</section>
+
+<section aria-labelledby="repro">
+  <h2 id="repro">Reproduce</h2>
+  <pre>uv sync --inexact --extra server
+scripts/install_llama_cpp.sh                       # llama.cpp b11583, built with CUDA for this GPU
+scripts/get_model.sh deepseek-r1:7b deepseek-r1:1.5b
+.venv/bin/olama server start                       # :8080, 12 × 16k, q8_0 KV
+.venv/bin/olama doctor
+.venv/bin/olama ask "How many positive divisors does 720 have?" --kind math
+setsid nohup scripts/run_all.sh &amp;                   # full evaluation, resumable
+python scripts/build_report.py --run main          # refresh this page</pre>
+</section>
+</main>
+
+</body></html>

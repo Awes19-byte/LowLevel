@@ -1,0 +1,1573 @@
+// v10_newsoft: v9_updated (below) with a new softmax for prefill: a fixed shift per row anchored on the first key
+// tile (a), Q K^T with fp16 accumulation (f), an overflow counter (d), and optional exact skipping of key tiles (b).
+// No fallback: a row that overflows has an untrustworthy output (inf, NaN or beyond fp16 rounding); forward_with_stats
+// counts such rows. Known limitation, to be fixed.
+//
+// Softmax is shift-invariant: softmax(S_i) = 2^(x_i - c) / sum_j 2^(x_ij - c) for any c (x = S scale log2(e)). The
+// online softmax tracks the running row max only to keep 2^(x - c) in range; v10 fixes c per row instead.
+//
+//   (a) Anchored shift. c_i = m0_i + h, with m0_i the row's exact max over the block's first key tile (a row that
+//       sees any key of the block's range sees the range's first key) and h = kAnchorHeadroom = 3. At the row's real
+//       max m_i >= m0_i, P = 2^(m_i - c_i) >= 2^-3: l_i >= 2^-3 and the largest P stay normal fp16 numbers (the
+//       online softmax has l_i >= 1). After the first tile there is no row max, no quad shuffle, no alpha and no
+//       rescale: P comes straight from the Q K^T accumulators (one FFMA + one EX2) and P V adds into O with alpha = 1.
+//       In v9's ncu report (N=4096, d=128) that bookkeeping was 10.8% of the warp stall samples and 11.3% of the
+//       instructions. (A first version took c_i from a Cauchy-Schwarz bound |q_i| max_j |k_j|: on Gaussian inputs
+//       it overshot the real max by about 15 in base 2, 9% of the rows failed its precision check, and every block
+//       of 128 rows fell back to the online softmax, so the kernel ran twice. Simulated, 2026-11-28.)
+//   (d) Overflow counter (no recompute). A later tile can exceed m0_i, so P can exceed 1. Change 1's fp16 partial of
+//       one tile is at most sum_j P_ij |v_j| <= 448 sum_{j in tile} P_ij <= 448 * 4 * L_i, where L_i is the largest
+//       sum of one tile's P held by one lane (each lane of a quad holds a quarter of a tile's keys). The kernel tracks
+//       L_i; a row that sees a key with 4 * 448 * L_i > 32752 (half of the largest fp16: rounding margin) or a
+//       non-finite l_i is counted by forward_with_stats (forward skips the check). Simulated on Gaussian inputs
+//       (d=128 and 64, both masks, N=4096 and 8192): no row overflows with h = 3.
+//   (b) Exact tile skipping, opt-in: forward_with_stats(..., skip=True). Gaussian keys never allow it, and it needs
+//       a pass over K (myfa_v10_meta_kernel): kn_T = max_{j in T} |k_j| for every key tile (square root rounded up).
+//       Cauchy-Schwarz: x_ij <= scale_log2 |q_i| kn_T (1 + 2^-8) (the margin covers the fp8 mma's accumulation error,
+//       about 2^-12, and the norms' rounding). If scale_log2 q_max kn_T (1 + 2^-8) <= m0_min + h - (kSkipLog2 + 2)
+//       (q_max, m0_min: over the block's rows), every P of the tile is below 2^-26, would round to 0 in the fp16 P
+//       anyway, and the tile is neither loaded nor computed. The first tile, which gives the anchors, always runs.
+//   (f) Q K^T with fp16 accumulation (QMMA.16832.F16): measured 2048 FLOP per clock per SM on this GPU, against 1024
+//       for fp32 accumulation, so the tensor floor of S drops by half (N=4096, d=128: 0.695 -> 0.348 ms at 1.665 GHz;
+//       the whole floor 1.390 -> 1.043 ms). S is held as 16 fp16x2 registers per thread instead of 32 floats, then
+//       widened to fp32 (exactly) for the mask, the anchors and the exponentials. Precision: the running sum is an
+//       fp16 (2^-11 relative) after each 32-wide k-step; a CPU emulation of that rounding on bench.py's inputs gave a
+//       max error of 2.1e-3 (d=128, causal), 2.5e-4 (d=128), 1.0e-3 / 1.9e-4 (d=64), against the 1e-2 limit
+//       (2026-11-28). Overflow: |S| > 65504 becomes +-inf. +inf reaches the exponentials (or the anchor: inf - inf =
+//       NaN): the row's output is wrong, and its lane sums of (d) are inf or NaN, so forward_with_stats counts it.
+//       -inf (a score below -65504) gives P = 0, its value in the limit. On bench.py's inputs |S| <= 63.
+//   Measuring: forward_with_stats returns [tiles skipped, rows that failed the overflow check (d), blocks].
+//
+// v9_updated: v8_unified (below) plus the changes for fp8 prefill listed here (RTX 4080 Laptop, sm_89).
+//
+//   1. P V accumulates in fp16 inside a key tile, then in fp32 across tiles (two-level accumulation).
+//      Tensor-core rates on this GPU, FLOP per clock per SM, measured with mma.sync back to back (2026-11-28) and
+//      equal to the Ada whitepaper v2.02: f16 x f16 -> f32 512, f16 x f16 -> f16 1024, e4m3 x e4m3 -> f32 1024.
+//      P V was the 512 path: two thirds of the tensor time. With an fp16 accumulator it runs at 1024.
+//      No overflow is possible: p <= 1 (the row max includes the current tile) and |v| <= 448 (largest e4m3), so
+//      a tile's partial sum is at most kBlockN * 448 = 28,672 (64 keys) or 57,344 (128 keys) < 65,504 (largest
+//      fp16). The partial starts at 0 every tile and is folded into the fp32 O with one FFMA that also applies
+//      alpha: O = alpha O + partial.
+//   2. A warp may own 32 query rows (two m16 tiles) instead of 16: every K and V fragment it loads from shared
+//      memory, and every fp8 -> fp16 widening of V, then feeds twice as many mma. FlashAttention-2 uses 128 x 32
+//      tiles with 4 warps (32 rows per warp) for d=128 non-causal on sm86/sm89 (flash_fwd_launch_template.h).
+//      Q can stay in registers or be read again from shared memory every tile (as FlashAttention-2 does), which
+//      frees 32 registers for the second m tile.
+//   3. Three forms of the main loop (Cfg::kLoop): plain (one S), S-ahead (v8's overlap: S_{t+1} during the softmax
+//      of S_t, a second fp32 S) and P V-behind (P_{t-1} V_{t-1} during the softmax of S_t: the previous P in fp16,
+//      half the registers of an S, and two V buffers).
+//   Measured (ncu, N=4096, d=128, non-causal, 1.665 GHz locked): v8_unified 2.357 ms, v9 with 32 rows per warp,
+//   32-key tiles, plain loop, Q in shared memory 1.698 ms (1.39x). Each case's configuration is in Tiles (host
+//   side); tune_v9.py times candidates against each other.
+//
+// What follows is v8_unified's description, still true of this file.
+//
+// v8_unified: one attention kernel with every idea of v4 to v8 (guide sections 0.4 and 0.5).
+//
+//   forward(q, k, v, causal) -> o          prefill: q [B, Hq, N, d], k and v [B, Hkv, N, d] (Hkv divides Hq)
+//   decode(q, k_cache, v_cache, block_table, seq_lens, num_splits=0, k_scale=1, v_scale=1, q_scale=1) -> o
+//                                          decode: q [B, Hq, d] (or [B, Hq, Nq, d]: the last Nq tokens of each
+//                                          sequence, causal), K and V in a paged cache
+//
+// Both run the same kernel, myfa_v10_kernel. v3 is the starting point (tensor cores, P in registers, 4 warps of
+// 16 query rows each). On top of it:
+//
+//   v4  cp.async pipeline. Tiles go global -> shared memory without passing through registers, one K and one V
+//       buffer: K_{t+1} is copied while P V_{t-1} runs, V_t while S_{t+1} and the softmax of S_t run.
+//       Inside each warp, S_{t+1} = Q K_{t+1}^T is issued between the instructions of the softmax of S_t
+//       (FlashAttention-3's intra-warpgroup overlap, with mma.sync): the tensor cores work while the softmax runs.
+//   v5  XOR swizzle instead of padding: 16-byte chunk c of row r is stored at position c ^ (r % 8). Every
+//       ldmatrix stays conflict-free without the 16 bytes of padding per row (1/8 of a 128-byte fp8 row).
+//   v6  causal: key tiles that every row of the block masks are never loaded, the mask is only computed on
+//       tiles that need it, and the longest query tiles are launched first.
+//   v7  exp2 with log2(e) folded into the scale: each probability is one FFMA + one MUFU.EX2, and the row max
+//       is taken on raw scores. Tile sizes chosen by measurement (see Tiles below).
+//   v8  - grouped-query attention: the G query heads that share a KV head are rows of the same block
+//         (row = token * G + head in group), so each K/V tile is loaded once for all G heads;
+//       - a paged KV cache: key j of sequence b is row (block_table[b][j / page_size] * page_size + j % page_size)
+//         of the cache; the page ids of tile t+1 are fetched while tile t is computed;
+//       - split-KV: when (query tiles x B x Hkv) blocks can't fill the GPU (decode), the keys are cut into
+//         num_splits chunks, one block each. Every block writes its normalized partial O and its log-sum-exp;
+//         the last block of a query tile to finish (an atomic counter tells it) merges them:
+//            o = sum_s w_s o_s,  w_s = 2^(lse_s - M) / sum_s' 2^(lse_s' - M)   (guide section 0.5, base 2).
+//         So the merge needs no second kernel.
+//       - fp8 everywhere: q, k, v and the KV cache are fp8 e4m3, with per-tensor scales in decode (SGLang's
+//         --kv-cache-dtype fp8_e4m3, k_scale / v_scale, and q_scale): half the bytes of fp16.
+//
+// Types: fp8 e4m3 is the only input type (fp16, bf16 and e5m2 are rejected); o is fp16.
+//   Q K^T  QMMA m16n8k32 (fp8 tensor cores, v3): Q and K go from global memory to the tensor cores in fp8.
+//   P V    V stays fp8 in shared memory (cp.async copies bytes; it can't convert). ldmatrix.trans moves 16-bit
+//          pairs, one byte permutation regroups them by column and one instruction widens each pair to fp16
+//          (pv_block below); P is fp16, HMMA m16n8k16.
+// Head dimension 64 or 128.
+
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <type_traits>
+#include <tuple>
+#include <vector>
+
+namespace {
+
+constexpr int kMaxGrid = 65535;  // gridDim.y and gridDim.z limit
+constexpr int kMaxSplits = 64;   // two per lane in the merge
+constexpr float kLog2e = 1.4426950408889634f;
+// v10 (see the top of the file).
+constexpr float kAnchorHeadroom = 3.0f;                      // (a): c_i = m0_i + 3, base 2
+constexpr float kLaneSumLimit = 32752.0f / (4.0f * 448.0f);  // (d): 4 * 448 * L_i <= 32752
+constexpr int kSkipLog2 = 25;                                // (b): skip when every P is below 2^-(kSkipLog2 + 1)
+constexpr float kNormMargin = 1.00390625f;                   // (b): 1 + 2^-8
+
+using fp8 = __nv_fp8_e4m3;  // the only input type of v8
+
+// ================================================================================================ PTX wrappers
+
+// Q K^T: d += a * b for one 16 x 8 tile, k = 32 fp8 e4m3 values (QMMA). Fragment layouts: v3_mma.cu.
+__device__ __forceinline__ void mma_e4m3(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// v10 (f): the same with an fp16 accumulator (QMMA.16832.F16, twice the rate). d[0] holds row g, columns 2c and 2c+1
+// (fp16 pair); d[1] holds row g+8: the elements of d[0..1] and d[2..3] of mma_e4m3.
+__device__ __forceinline__ void mma_e4m3_acc16(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// P V: d += a * b for one 16 x 8 tile, k = 16 fp16 values (HMMA).
+__device__ __forceinline__ void mma_f16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// P V with an fp16 accumulator (HMMA.16816.F16, twice the rate of the fp32 one on this GPU). d[0] holds row g,
+// columns 2c and 2c+1 (fp16 pair); d[1] holds row g+8: the same elements as d[0..1] and d[2..3] of mma_f16.
+__device__ __forceinline__ void mma_f16_acc16(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const unsigned char* row) {
+    const auto addr = static_cast<uint32_t>(__cvta_generic_to_shared(row));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+}
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], const unsigned char* row) {
+    const auto addr = static_cast<uint32_t>(__cvta_generic_to_shared(row));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+}
+
+// 16 bytes global -> shared memory without registers. valid = false reads nothing and writes 16 zero bytes.
+// .cg: cached in L2 only (each tile is copied once per block).
+__device__ __forceinline__ void cp_async_16(unsigned char* smem_dst, const void* gmem_src, bool valid) {
+    const auto dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    const int src_bytes = valid ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(gmem_src), "r"(src_bytes));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+// Wait for all of this thread's copies; __syncthreads() afterwards makes every thread's copies visible.
+__device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
+
+// 2^x in one MUFU.EX2. ex2(-inf) = 0.
+__device__ __forceinline__ float ex2(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
+    return y;
+}
+
+// ================================================================================================ conversions
+
+// Two fp32 values rounded into one register of two fp16 values, lo in the low half.
+__device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
+    const __half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+__device__ __forceinline__ void store_half2(__half* dst, float lo, float hi) {
+    *reinterpret_cast<uint32_t*>(dst) = pack_half2(lo, hi);
+}
+__device__ __forceinline__ void store_half4(__half* dst, float a, float b, float c, float d) {
+    *reinterpret_cast<uint2*>(dst) = make_uint2(pack_half2(a, b), pack_half2(c, d));
+}
+
+// One register of two fp16 values -> two fp32 values (exact).
+__device__ __forceinline__ float2 half2_to_float2(uint32_t h) {
+    return __half22float2(*reinterpret_cast<const __half2*>(&h));
+}
+
+// Two fp8 e4m3 values (low byte first) -> two fp16 values in one register, low half first. Exact; one instruction.
+__device__ __forceinline__ uint32_t e4m3x2_to_half2(uint32_t two_bytes) {
+    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(two_bytes), __NV_E4M3);
+    return static_cast<uint32_t>(h.x) | (static_cast<uint32_t>(h.y) << 16);
+}
+
+__device__ __forceinline__ float quad_max(float x) {
+    x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 1));
+    return fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 2));
+}
+__device__ __forceinline__ float quad_sum(float x) {
+    x += __shfl_xor_sync(0xffffffffu, x, 1);
+    return x + __shfl_xor_sync(0xffffffffu, x, 2);
+}
+__device__ __forceinline__ float warp_max(float x) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, off));
+    return x;
+}
+__device__ __forceinline__ float warp_sum(float x) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) x += __shfl_xor_sync(0xffffffffu, x, off);
+    return x;
+}
+__device__ __forceinline__ float warp_min(float x) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) x = fminf(x, __shfl_xor_sync(0xffffffffu, x, off));
+    return x;
+}
+
+// v10 (b): the sum of the squares of the 16 fp8 e4m3 values of a 16-byte chunk, in fp32 (each square is exact).
+__device__ __forceinline__ float e4m3x16_sum_sq(uint4 w) {
+    const uint32_t words[4] = {w.x, w.y, w.z, w.w};
+    float s = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const float2 f = half2_to_float2(e4m3x2_to_half2((words[i] >> (16 * h)) & 0xffffu));
+            s = fmaf(f.x, f.x, s);
+            s = fmaf(f.y, f.y, s);
+        }
+    }
+    return s;
+}
+
+// ================================================================================================ configuration
+
+// v5: byte offset of 16-byte chunk `chunk` of row `row` in a swizzled tile with rows of kRowBytes bytes.
+// An ldmatrix reads one chunk position from 8 consecutive rows; the XOR sends those 8 reads to 8 different
+// 16-byte groups of banks. Rows of 64 bytes (fp8, d=64) put two rows in one 128-byte line: XOR with (row/2) % 4.
+template <int kRowBytes>
+__device__ __forceinline__ int swz(int row, int chunk) {
+    constexpr int kChunks = kRowBytes / 16;
+    static_assert(kChunks == 4 || kChunks >= 8, "rows of 64, 128 or 256 bytes");
+    if constexpr (kChunks >= 8) {
+        return row * kRowBytes + ((chunk ^ (row & 7)) << 4);
+    } else {
+        return row * kRowBytes + ((chunk ^ ((row >> 1) & 3)) << 4);
+    }
+}
+
+// Main-loop forms (Cfg::kLoop), change 3.
+//   kLoopPlain     one S in registers; per tile: S = Q K^T, softmax, P V (FlashAttention-2).
+//   kLoopSAhead    S_{t+1} = Q K_{t+1}^T is issued between the softmax instructions of S_t (v4/v8): the tensor cores
+//                  work during the softmax; costs a second S in fp32 registers.
+//   kLoopPvBehind  P_{t-1} V_{t-1} is issued between the softmax instructions of S_t: the same overlap, but the extra
+//                  state is P_{t-1} packed in fp16 (half the registers of an S) and a second V buffer.
+//   kLoopFixedShift  v10: one S in registers, P = 2^(x - c_i) with the anchored shift of (a), Q K^T in fp16 (f) if
+//                    kQkAcc16, the overflow counter (d), tiles skipped by (b) if asked.
+constexpr int kLoopPlain = 0, kLoopSAhead = 1, kLoopPvBehind = 2, kLoopFixedShift = 3;
+
+template <int D_, int kWarps_, int kMTiles_, int kBlockN_, bool kPaged_, int kRegFloor_, int kLoop_, bool kQInRegs_,
+          bool kPvAcc16_, bool kQkAcc16_ = false>
+struct Cfg {
+    static constexpr int D = D_;
+    static constexpr int kWarps = kWarps_;
+    static constexpr int kThreads = kWarps * 32;
+    static constexpr int kMTiles = kMTiles_;            // m16 tiles of query rows per warp (v3: 1)
+    static constexpr int kWarpRows = 16 * kMTiles;      // query rows per warp
+    static constexpr int kBlockM = kWarps * kWarpRows;  // query rows per block
+    static constexpr int kBlockN = kBlockN_;            // keys per tile
+    static constexpr bool kPaged = kPaged_;
+    static constexpr int kLoop = kLoop_;          // kLoopPlain, kLoopSAhead or kLoopPvBehind
+    static constexpr bool kQInRegs = kQInRegs_;  // Q fragments in registers, or read from shared memory every tile
+    static constexpr bool kPvAcc16 = kPvAcc16_;  // P V accumulates in fp16 inside a tile (change 1)
+    static constexpr bool kQkAcc16 = kQkAcc16_;  // v10 (f): the fixed-shift loop's Q K^T accumulates in fp16
+
+    static constexpr int kRowBytes = D;             // one row of Q, K or V: D fp8 values
+    static constexpr int kQKSteps = kRowBytes / 32;  // QMMA k-steps along d (Q fragments per row pair)
+    static constexpr int kSTiles = kBlockN / 8;
+    static constexpr int kPKSteps = kBlockN / 16;   // P V k-steps (16 keys each)
+    static constexpr int kOTiles = D / 8;
+    static constexpr int kVBufs = kLoop == kLoopPvBehind ? 2 : 1;  // V_{t-1} stays while V_t is copied
+
+    // Byte offsets. Q in registers: K | Q, then V | flag (Q is only needed until each warp has its fragments, so
+    // the V buffers reuse its space). Q read every tile: K | V | Q | flag.
+    static constexpr int kTileBytes = kBlockN * kRowBytes;  // one K or V tile
+    static constexpr int kVBytes = kVBufs * kTileBytes;
+    static constexpr int kQBytes = kBlockM * kRowBytes;
+    static constexpr int kK = 0;
+    static constexpr int kV = kTileBytes;
+    static constexpr int kQ = kQInRegs ? kV : kV + kVBytes;
+    static constexpr int kFlag = kQInRegs ? kV + (kQBytes > kVBytes ? kQBytes : kVBytes)
+                                          : kQ + kQBytes;  // "last split" flag
+    static constexpr int kScratch = kFlag + 16;  // v10 (b): two floats per warp for block reductions
+    static constexpr int kSmemBytes = kScratch + 64;
+
+    // Register target for __launch_bounds__: as many blocks as fit in shared memory, but not so many that a
+    // thread gets fewer than kRegFloor registers (see Tiles).
+    static constexpr int kRegFloor = kRegFloor_;
+    static constexpr int kSmemBlocks = (100 * 1024) / (kSmemBytes + 1024);
+    static constexpr int kRegBlocks = 65536 / (kThreads * kRegFloor);
+    static constexpr int kFitBlocks = kSmemBlocks < kRegBlocks ? kSmemBlocks : kRegBlocks;
+    static constexpr int kMinBlocks = kFitBlocks < 1 ? 1 : kFitBlocks;
+
+    static_assert(kBlockN % 32 == 0, "P V steps over 16 keys; the softmax splits S into quarters of 8-key tiles");
+    static_assert(kSmemBytes <= 101376, "more than the 99 KiB of shared memory a block can have on sm_89");
+    // Change 1's overflow bound: a tile's fp16 partial sum is at most kBlockN * 448 (see the top of the file).
+    static_assert(!kPvAcc16 || kBlockN * 448 <= 65504, "fp16 P V partial sums could overflow");
+    // P V-behind adds P_{t-1} V_{t-1} to O after the softmax of S_t has computed alpha_t: only the fp16 partial
+    // (folded in with its own alpha_{t-1}) keeps the order right.
+    static_assert(kLoop != kLoopPvBehind || kPvAcc16, "the P V-behind loop needs fp16 P V accumulation");
+    // v10: (d) bounds change 1's fp16 partial sums; (b) reads the metadata of contiguous K.
+    static_assert(kLoop != kLoopFixedShift || (kPvAcc16 && !kPaged), "fixed shift: prefill with kPvAcc16");
+    static_assert(2 * kWarps <= 16, "kScratch holds two floats per warp");
+    // (f): an fp16 overflow of S is only counted by (d), not recomputed.
+    static_assert(!kQkAcc16 || kLoop == kLoopFixedShift, "fp16 Q K^T only in the fixed-shift loop");
+};
+
+// Runtime arguments.
+struct Params {
+    const void* q;
+    const void* k;
+    const void* v;
+    void* o;
+    float* o_part;          // [num_splits, B, Hq, Nq, d]   (num_splits > 1 only)
+    float* lse_part;        // [num_splits, B, Hq, Nq], base 2
+    int* counters;          // one per (query tile, b, kv head); 0 between calls
+    const int* block_table; // [B, max_pages] (paged only)
+    const int* seq_lens;    // [B] (paged only)
+    float* k_norm;          // v10 (b): [B * Hkv, meta_tiles] largest key norm of each key tile (skip only)
+    int meta_tiles;         // v10 (b): key tiles of kBlockN keys per (sequence, KV head)
+    int* stats;             // v10, optional: [tiles skipped, rows that failed the overflow check (d), blocks]
+    bool skip;              // v10 (b): skip key tiles that provably contribute nothing (needs k_norm)
+    int batch, q_heads, kv_heads, group;
+    int nq;                 // query tokens per sequence
+    int nk;                 // keys per sequence (contiguous K/V only)
+    int max_pages, page_size;
+    int num_splits;
+    float scale_log2;       // softmax scale * q_scale * k_scale * log2(e)
+    float v_scale;
+    bool causal;            // query token i sees keys j <= i + (L - nq)
+};
+
+// Rows and chunks a thread copies in a tile of kRows rows of kRowBytes bytes.
+template <class C, int kRows, int kRowBytes>
+struct TileCopy {
+    static constexpr int kChunksPerRow = kRowBytes / 16;
+    static constexpr int kChunks = kRows * kChunksPerRow;
+    static constexpr int kIters = (kChunks + C::kThreads - 1) / C::kThreads;
+    static constexpr int kRowStep = C::kThreads / kChunksPerRow;  // threads per row divide the block evenly
+    static_assert(C::kThreads % kChunksPerRow == 0, "a thread keeps the same chunk column in every row");
+    __device__ static bool active(int it) {
+        return kChunks % C::kThreads == 0 || static_cast<int>(threadIdx.x) + it * C::kThreads < kChunks;
+    }
+    __device__ static int row(int it) { return static_cast<int>(threadIdx.x) / kChunksPerRow + it * kRowStep; }
+    __device__ static int chunk() { return static_cast<int>(threadIdx.x) % kChunksPerRow; }
+};
+
+// Where the keys of one (sequence, KV head) are: contiguous rows, or pages through the block table.
+template <class C>
+struct KVSource {
+    using Copy = TileCopy<C, C::kBlockN, C::kRowBytes>;
+    const fp8* k;
+    const fp8* v;
+    const int* table;
+    int64_t token_stride;  // elements between keys j and j + 1 of a page (contiguous: d)
+    int page_size;
+    int len;               // keys of this sequence
+
+    // Paged: the page id of every row this thread will copy in the tile starting at key j0.
+    __device__ void fetch_pages(int (&pages)[Copy::kIters], int j0) const {
+        if constexpr (C::kPaged) {
+#pragma unroll
+            for (int it = 0; it < Copy::kIters; ++it) {
+                const int j = j0 + Copy::row(it);
+                pages[it] = (Copy::active(it) && j < len) ? table[j / page_size] : 0;
+            }
+        }
+    }
+
+    // One K or V tile (keys j0 .. j0 + kBlockN - 1) -> shared memory, swizzled. Keys >= len become zeros.
+    __device__ void copy(const fp8* base, unsigned char* dst, int j0, const int (&pages)[Copy::kIters]) const {
+        constexpr int kValuesPerChunk = 16;
+#pragma unroll
+        for (int it = 0; it < Copy::kIters; ++it) {
+            if (!Copy::active(it)) break;
+            const int row = Copy::row(it);
+            const int j = j0 + row;
+            const bool valid = j < len;
+            int64_t offset = 0;
+            if (valid) {
+                if constexpr (C::kPaged) {
+                    const int page_index = j / page_size;
+                    offset = (static_cast<int64_t>(pages[it]) * page_size + (j - page_index * page_size)) * token_stride;
+                } else {
+                    offset = static_cast<int64_t>(j) * token_stride;
+                }
+            }
+            cp_async_16(dst + swz<C::kRowBytes>(row, Copy::chunk()),
+                        base + offset + Copy::chunk() * kValuesPerChunk, valid);
+        }
+    }
+};
+
+// ================================================================================================ the kernel
+
+// O += P V for 16 keys, fp8 V. ldmatrix.trans moves 16-bit values, so it is given pairs of fp8 values: thread
+// (g, c) receives, for keys 2c, 2c+1 and the byte pair 2g, 2g+1 of a 16-column chunk,
+//   [V(2c, 2g), V(2c, 2g+1), V(2c+1, 2g), V(2c+1, 2g+1)].
+// One byte permutation regroups them by column: (V(2c, 2g), V(2c+1, 2g)) is the B register of an 8-column tile of
+// the even columns 0, 2, ..., 14, and (V(2c, 2g+1), V(2c+1, 2g+1)) of the odd columns; one instruction each widens
+// them to fp16. So acc[4j + 0..3] are the even and odd columns of 32j..32j+15, then of 32j+16..32j+31, and thread
+// c holds columns 4c..4c+3 of each 16-column half (stored with one 8-byte write).
+//
+// One call does one 32-column block j of a whole key tile: the kPKSteps k-steps of 16 keys. Every widened V
+// fragment feeds the kMTiles m tiles of the warp (change 2). With kPvAcc16 (change 1) the 4 accumulator tiles of
+// block j sum the tile in fp16, starting from 0, then O = alpha O + partial in fp32 (alpha: this tile's rescale,
+// so the softmax doesn't multiply O separately). Without it, P V accumulates straight into O in fp32 (O was
+// already multiplied by alpha). j must be a compile-time constant after unrolling (it indexes registers).
+template <class C>
+__device__ __forceinline__ void pv_block(float (&acc)[C::kMTiles][C::kOTiles][4],
+                                         const uint32_t (&p_frag)[C::kMTiles][C::kPKSteps][4],
+                                         const float (&alpha)[C::kMTiles][2], const unsigned char* v_s, int a_row,
+                                         int a_chunk, int j) {
+    {
+        uint32_t part[C::kMTiles][4][2];  // fp16 partial sums of accumulator tiles 4j..4j+3 (kPvAcc16 only)
+        if constexpr (C::kPvAcc16) {
+#pragma unroll
+            for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) part[mt][q][0] = part[mt][q][1] = 0u;
+            }
+        }
+#pragma unroll
+        for (int kk = 0; kk < C::kPKSteps; ++kk) {
+            uint32_t r[4];
+            ldmatrix_x4_trans(r, v_s + swz<C::kRowBytes>(kk * 16 + a_row, 2 * j + a_chunk));
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const uint32_t keys_lo = __byte_perm(r[2 * half], 0, 0x3120);      // keys 2c, 2c+1
+                const uint32_t keys_hi = __byte_perm(r[2 * half + 1], 0, 0x3120);  // keys 2c+8, 2c+9
+                const uint32_t even0 = e4m3x2_to_half2(keys_lo & 0xffffu), even1 = e4m3x2_to_half2(keys_hi & 0xffffu);
+                const uint32_t odd0 = e4m3x2_to_half2(keys_lo >> 16), odd1 = e4m3x2_to_half2(keys_hi >> 16);
+#pragma unroll
+                for (int mt = 0; mt < C::kMTiles; ++mt) {
+                    if constexpr (C::kPvAcc16) {
+                        mma_f16_acc16(part[mt][2 * half], p_frag[mt][kk], even0, even1);
+                        mma_f16_acc16(part[mt][2 * half + 1], p_frag[mt][kk], odd0, odd1);
+                    } else {
+                        mma_f16(acc[mt][4 * j + 2 * half], p_frag[mt][kk], even0, even1);
+                        mma_f16(acc[mt][4 * j + 2 * half + 1], p_frag[mt][kk], odd0, odd1);
+                    }
+                }
+            }
+        }
+        if constexpr (C::kPvAcc16) {
+#pragma unroll
+            for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    float* o = acc[mt][4 * j + q];
+                    const float2 top = half2_to_float2(part[mt][q][0]);     // row g
+                    const float2 bottom = half2_to_float2(part[mt][q][1]);  // row g + 8
+                    o[0] = fmaf(o[0], alpha[mt][0], top.x);
+                    o[1] = fmaf(o[1], alpha[mt][0], top.y);
+                    o[2] = fmaf(o[2], alpha[mt][1], bottom.x);
+                    o[3] = fmaf(o[3], alpha[mt][1], bottom.y);
+                }
+            }
+        }
+    }
+}
+
+// O += P V for a whole key tile: the D / 32 column blocks.
+template <class C>
+__device__ __forceinline__ void pv_tile(float (&acc)[C::kMTiles][C::kOTiles][4],
+                                        const uint32_t (&p_frag)[C::kMTiles][C::kPKSteps][4],
+                                        const float (&alpha)[C::kMTiles][2], const unsigned char* v_s, int a_row,
+                                        int a_chunk) {
+#pragma unroll
+    for (int j = 0; j < C::D / 32; ++j) pv_block<C>(acc, p_frag, alpha, v_s, a_row, a_chunk, j);
+}
+
+template <class C>
+__global__ void __launch_bounds__(C::kThreads, C::kMinBlocks) myfa_v10_kernel(const Params p) {
+    using KVCopy = TileCopy<C, C::kBlockN, C::kRowBytes>;
+    using QCopy = TileCopy<C, C::kBlockM, C::kRowBytes>;
+    constexpr int D = C::D;
+    constexpr int kBlockM = C::kBlockM;
+    constexpr int kBlockN = C::kBlockN;
+
+    extern __shared__ __align__(128) unsigned char smem[];
+    unsigned char* const k_s = smem + C::kK;
+    unsigned char* const v_s = smem + C::kV;
+    unsigned char* const q_s = smem + C::kQ;  // Q in registers: the same bytes as V (Q is read before V lands)
+    int* last_flag = reinterpret_cast<int*>(smem + C::kFlag);
+
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int g = lane / 4;
+    const int c = lane % 4;
+
+    // ---- which rows and keys this block owns
+    // v6: with the causal mask, query tile i sees about i + 1 key tiles. Launching the longest tiles first
+    // leaves the short ones to fill the SMs at the end.
+    const int q_tile = p.causal ? static_cast<int>(gridDim.x - 1 - blockIdx.x) : static_cast<int>(blockIdx.x);
+    const int b = blockIdx.y / p.kv_heads;
+    const int kv_head = blockIdx.y % p.kv_heads;
+    const int split = blockIdx.z;
+    const int rows_total = p.nq * p.group;  // v8: row = token * G + head in group
+    const int row0 = q_tile * kBlockM;
+    const int len = C::kPaged ? p.seq_lens[b] : p.nk;
+    const int shift = len - p.nq;  // query token i is key i + shift (its new tokens are the last nq)
+    const int min_token = row0 / p.group;
+    const int max_token = (min(row0 + kBlockM, rows_total) - 1) / p.group;
+    // v6: keys past the block's last visible key are never loaded.
+    const int kv_needed = p.causal ? max(0, min(len, max_token + shift + 1)) : len;
+    const int per_split = ((len + p.num_splits - 1) / p.num_splits + kBlockN - 1) / kBlockN * kBlockN;
+    const int kv_begin = split * per_split;
+    const int kv_end = min(kv_needed, kv_begin + per_split);
+    const int n_tiles = kv_end > kv_begin ? (kv_end - kv_begin + kBlockN - 1) / kBlockN : 0;
+    const bool warp_has_rows = row0 + warp * C::kWarpRows < rows_total;
+
+    KVSource<C> src;
+    if constexpr (C::kPaged) {
+        src.k = static_cast<const fp8*>(p.k) + static_cast<int64_t>(kv_head) * D;
+        src.v = static_cast<const fp8*>(p.v) + static_cast<int64_t>(kv_head) * D;
+        src.table = p.block_table + static_cast<int64_t>(b) * p.max_pages;
+        src.token_stride = static_cast<int64_t>(p.kv_heads) * D;
+    } else {
+        const int64_t head_offset = (static_cast<int64_t>(b) * p.kv_heads + kv_head) * p.nk * D;
+        src.k = static_cast<const fp8*>(p.k) + head_offset;
+        src.v = static_cast<const fp8*>(p.v) + head_offset;
+        src.table = nullptr;
+        src.token_stride = D;
+    }
+    src.page_size = p.page_size;
+    src.len = len;
+
+    // ldmatrix lane addressing (v3_mma.cu): A-style for Q and V, B-style for K.
+    const int a_row = (lane & 7) + ((lane >> 3) & 1) * 8;
+    const int a_chunk = lane >> 4;
+    const int b_row = (lane & 7) + (lane >> 4) * 8;
+    const int b_chunk = (lane >> 3) & 1;
+
+    // ---- prologue: the Q tile and K_0 together, then Q into registers
+    int pages[KVCopy::kIters] = {};
+    int next_pages[KVCopy::kIters] = {};
+    src.fetch_pages(pages, kv_begin);
+    {
+        const fp8* q = static_cast<const fp8*>(p.q);
+        constexpr int kValuesPerChunk = 16;
+#pragma unroll
+        for (int it = 0; it < QCopy::kIters; ++it) {
+            if (!QCopy::active(it)) break;
+            const int row = QCopy::row(it);
+            const int r = row0 + row;
+            const bool valid = r < rows_total;
+            int64_t offset = 0;
+            if (valid) {
+                const int token = r / p.group;
+                const int head = kv_head * p.group + r % p.group;
+                offset = ((static_cast<int64_t>(b) * p.q_heads + head) * p.nq + token) * D;
+            }
+            cp_async_16(q_s + swz<C::kRowBytes>(row, QCopy::chunk()), q + offset + QCopy::chunk() * kValuesPerChunk,
+                        valid);
+        }
+    }
+    if (n_tiles > 0) src.copy(src.k, k_s, kv_begin, pages);
+    cp_async_commit();
+    cp_async_wait_all();
+    __syncthreads();
+
+    // v10 (b): |q| of this thread's rows (g and g + 8 of each m tile), from the Q tile in shared memory, before V may
+    // overwrite it. Each lane of a quad sums a quarter of the row's 16-byte chunks; the quad adds them. Rows past the
+    // end were zero-filled: |q| = 0. The square root is rounded up. Only when skipping (p.skip is uniform).
+    float q_norm[C::kMTiles][2];
+    if constexpr (C::kLoop == kLoopFixedShift) {
+        if (p.skip) {
+            constexpr int kChunks = C::kRowBytes / 16;  // 8 (d=128) or 4 (d=64)
+#pragma unroll
+            for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const int row = warp * C::kWarpRows + mt * 16 + g + 8 * r;
+                    float sum_sq = 0.0f;
+#pragma unroll
+                    for (int ch = c; ch < kChunks; ch += 4) {
+                        sum_sq += e4m3x16_sum_sq(*reinterpret_cast<const uint4*>(q_s + swz<C::kRowBytes>(row, ch)));
+                    }
+                    q_norm[mt][r] = __fsqrt_ru(quad_sum(sum_sq));
+                }
+            }
+        }
+    }
+
+    // Q fragments of m tile mt, k-step ks (rows warp * kWarpRows + 16 mt ...): loaded once into registers here, or
+    // read from shared memory at every k-step of S (kQInRegs = false, Q keeps its own shared memory).
+    uint32_t q_regs[C::kMTiles][C::kQKSteps][4];
+    auto load_q = [&](uint32_t (&f)[4], int mt, int ks) {
+        ldmatrix_x4(f, q_s + swz<C::kRowBytes>(warp * C::kWarpRows + mt * 16 + a_row, 2 * ks + a_chunk));
+    };
+    if constexpr (C::kQInRegs) {
+#pragma unroll
+        for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+            for (int ks = 0; ks < C::kQKSteps; ++ks) load_q(q_regs[mt][ks], mt, ks);
+        }
+        __syncthreads();  // every warp has its Q fragments: V may overwrite Q
+    }
+
+    float row_max[C::kMTiles][2];  // raw scores (v7: scale applied inside ex2)
+    float row_sum[C::kMTiles][2];  // this thread's columns; the quad adds them up at the end
+    float acc[C::kMTiles][C::kOTiles][4];
+#pragma unroll
+    for (int mt = 0; mt < C::kMTiles; ++mt) {
+        row_max[mt][0] = row_max[mt][1] = -INFINITY;
+        row_sum[mt][0] = row_sum[mt][1] = 0.0f;
+#pragma unroll
+        for (int ot = 0; ot < C::kOTiles; ++ot) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[mt][ot][e] = 0.0f;
+        }
+    }
+
+    // ---- the math of one key tile: S = Q K^T, then the online softmax and O += P V
+    // One mma k-step of S = Q K^T: 32 d values (32 bytes) for every key of the tile. Each K fragment read from
+    // shared memory feeds the kMTiles m tiles of the warp (change 2).
+    constexpr int kSSteps = C::kQKSteps;
+    using STile = float[C::kMTiles][C::kSTiles][4];
+    auto s_step = [&](STile& s, const unsigned char* k_tile, int kc) {
+        uint32_t q_mem[C::kMTiles][4];  // kQInRegs = false: this k-step's Q fragments, read now
+        if constexpr (!C::kQInRegs) {
+#pragma unroll
+            for (int mt = 0; mt < C::kMTiles; ++mt) load_q(q_mem[mt], mt, kc);
+        }
+#pragma unroll
+        for (int nt = 0; nt < C::kSTiles; nt += 2) {
+            uint32_t r[4];
+            ldmatrix_x4(r, k_tile + swz<C::kRowBytes>(nt * 8 + b_row, 2 * kc + b_chunk));
+#pragma unroll
+            for (int mt = 0; mt < C::kMTiles; ++mt) {
+                if constexpr (C::kQInRegs) {
+                    mma_e4m3(s[mt][nt], q_regs[mt][kc], r[0], r[1]);
+                    mma_e4m3(s[mt][nt + 1], q_regs[mt][kc], r[2], r[3]);
+                } else {
+                    mma_e4m3(s[mt][nt], q_mem[mt], r[0], r[1]);
+                    mma_e4m3(s[mt][nt + 1], q_mem[mt], r[2], r[3]);
+                }
+            }
+        }
+    };
+    auto zero_s = [&](STile& s) {
+#pragma unroll
+        for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+            for (int nt = 0; nt < C::kSTiles; ++nt) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) s[mt][nt][e] = 0.0f;
+            }
+        }
+    };
+    auto compute_s = [&](STile& s, const unsigned char* k_tile) {
+        zero_s(s);
+        if (!warp_has_rows) return;
+#pragma unroll
+        for (int kc = 0; kc < kSSteps; ++kc) s_step(s, k_tile, kc);
+    };
+    // v10 (f): S = Q K^T with fp16 accumulation, then widened to fp32 (exact) in the layout of compute_s.
+    auto compute_s16 = [&](STile& s, const unsigned char* k_tile) {
+        uint32_t s16[C::kMTiles][C::kSTiles][2];  // fp16 pairs: [0] row g, [1] row g + 8
+#pragma unroll
+        for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+            for (int nt = 0; nt < C::kSTiles; ++nt) s16[mt][nt][0] = s16[mt][nt][1] = 0u;
+        }
+        if (warp_has_rows) {
+#pragma unroll
+            for (int kc = 0; kc < kSSteps; ++kc) {
+                uint32_t q_mem[C::kMTiles][4];  // kQInRegs = false: this k-step's Q fragments, read now
+                if constexpr (!C::kQInRegs) {
+#pragma unroll
+                    for (int mt = 0; mt < C::kMTiles; ++mt) load_q(q_mem[mt], mt, kc);
+                }
+#pragma unroll
+                for (int nt = 0; nt < C::kSTiles; nt += 2) {
+                    uint32_t r[4];
+                    ldmatrix_x4(r, k_tile + swz<C::kRowBytes>(nt * 8 + b_row, 2 * kc + b_chunk));
+#pragma unroll
+                    for (int mt = 0; mt < C::kMTiles; ++mt) {
+                        if constexpr (C::kQInRegs) {
+                            mma_e4m3_acc16(s16[mt][nt], q_regs[mt][kc], r[0], r[1]);
+                            mma_e4m3_acc16(s16[mt][nt + 1], q_regs[mt][kc], r[2], r[3]);
+                        } else {
+                            mma_e4m3_acc16(s16[mt][nt], q_mem[mt], r[0], r[1]);
+                            mma_e4m3_acc16(s16[mt][nt + 1], q_mem[mt], r[2], r[3]);
+                        }
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+            for (int nt = 0; nt < C::kSTiles; ++nt) {
+                const float2 top = half2_to_float2(s16[mt][nt][0]);     // row g
+                const float2 bottom = half2_to_float2(s16[mt][nt][1]);  // row g + 8
+                s[mt][nt][0] = top.x;
+                s[mt][nt][1] = top.y;
+                s[mt][nt][2] = bottom.x;
+                s[mt][nt][3] = bottom.y;
+            }
+        }
+    };
+
+    // v6: only tiles that contain a masked entry compute the mask.
+    auto mask_s = [&](STile& s, int kv0) {
+        const bool needs_mask = kv0 + kBlockN > len || (p.causal && kv0 + kBlockN - 1 > min_token + shift);
+        if (!needs_mask) return;
+#pragma unroll
+        for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                // last visible key (causal)
+                const int limit = (row0 + warp * C::kWarpRows + mt * 16 + g + 8 * r) / p.group + shift;
+#pragma unroll
+                for (int nt = 0; nt < C::kSTiles; ++nt) {
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const int j = kv0 + nt * 8 + 2 * c + e;
+                        if (j >= len || (p.causal && j > limit)) s[mt][nt][2 * r + e] = -INFINITY;
+                    }
+                }
+            }
+        }
+    };
+
+    // The online softmax of one tile, in 8 slices (sl is a compile-time constant after unrolling), so that the
+    // overlap loop can put mma instructions of the next tile between them:
+    //   0: row max, new m, alpha    1-4: p = 2^(x c - m c) and its sum, a quarter of the columns each
+    //   5: l = alpha l + sum         6-7: O *= alpha, half of the accumulators each (not with kPvAcc16: P V
+    //                                     applies alpha when it adds the tile's partial sum, change 1)
+    float m_scaled[C::kMTiles][2], alpha[C::kMTiles][2], tile_sum[C::kMTiles][2];
+    auto softmax_slice = [&](STile& s, int sl) {
+        constexpr int kNtPerSlice = C::kSTiles / 4;
+        constexpr int kOtPerSlice = C::kOTiles / 2;
+        if (sl == 0) {
+#pragma unroll
+            for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    float tile_max = -INFINITY;
+#pragma unroll
+                    for (int nt = 0; nt < C::kSTiles; ++nt) {
+                        tile_max = fmaxf(tile_max, fmaxf(s[mt][nt][2 * r], s[mt][nt][2 * r + 1]));
+                    }
+                    tile_max = quad_max(tile_max);
+                    const float m_new = fmaxf(row_max[mt][r], tile_max);
+                    // With splits, a row may have seen no visible key yet (m_new = -inf): use 0 as the offset so
+                    // nothing computes -inf - (-inf). Its p values are all 0 anyway.
+                    m_scaled[mt][r] = (m_new == -INFINITY ? 0.0f : m_new) * p.scale_log2;
+                    // v7: exp(scale * (x - m)) = 2^(x * scale*log2(e) - m * scale*log2(e)): one FFMA + one EX2.
+                    alpha[mt][r] = ex2(row_max[mt][r] * p.scale_log2 - m_scaled[mt][r]);  // row_max = -inf: 0
+                    row_max[mt][r] = m_new;
+                    tile_sum[mt][r] = 0.0f;
+                }
+            }
+        } else if (sl <= 4) {
+#pragma unroll
+            for (int i = 0; i < kNtPerSlice; ++i) {
+                const int nt = (sl - 1) * kNtPerSlice + i;
+#pragma unroll
+                for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+#pragma unroll
+                        for (int e = 0; e < 2; ++e) {
+                            float& x = s[mt][nt][2 * r + e];
+                            x = ex2(fmaf(x, p.scale_log2, -m_scaled[mt][r]));  // masked: ex2(-inf) = 0
+                            tile_sum[mt][r] += x;
+                        }
+                    }
+                }
+            }
+        } else if (sl == 5) {
+#pragma unroll
+            for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+                for (int r = 0; r < 2; ++r) row_sum[mt][r] = alpha[mt][r] * row_sum[mt][r] + tile_sum[mt][r];
+            }
+        } else {
+            if constexpr (!C::kPvAcc16) {
+#pragma unroll
+                for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+                    for (int i = 0; i < kOtPerSlice; ++i) {
+                        const int ot = (sl - 6) * kOtPerSlice + i;
+                        acc[mt][ot][0] *= alpha[mt][0];
+                        acc[mt][ot][1] *= alpha[mt][0];
+                        acc[mt][ot][2] *= alpha[mt][1];
+                        acc[mt][ot][3] *= alpha[mt][1];
+                    }
+                }
+            }
+        }
+    };
+
+    // P straight from S's registers (v3): two neighbouring S tiles, rounded to fp16, are one A fragment of the
+    // P V mma.
+    using PFrag = uint32_t[C::kMTiles][C::kPKSteps][4];
+    auto pack_p = [&](STile& s, PFrag& p_frag) {
+#pragma unroll
+        for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+            for (int kk = 0; kk < C::kPKSteps; ++kk) {
+                p_frag[mt][kk][0] = pack_half2(s[mt][2 * kk][0], s[mt][2 * kk][1]);
+                p_frag[mt][kk][1] = pack_half2(s[mt][2 * kk][2], s[mt][2 * kk][3]);
+                p_frag[mt][kk][2] = pack_half2(s[mt][2 * kk + 1][0], s[mt][2 * kk + 1][1]);
+                p_frag[mt][kk][3] = pack_half2(s[mt][2 * kk + 1][2], s[mt][2 * kk + 1][3]);
+            }
+        }
+    };
+    // O += P V_t for the tile whose softmax just ran.
+    auto pv = [&](STile& s, const unsigned char* v_tile) {
+        uint32_t p_frag[C::kMTiles][C::kPKSteps][4];
+        pack_p(s, p_frag);
+        pv_tile<C>(acc, p_frag, alpha, v_tile, a_row, a_chunk);
+    };
+
+    // ---- v10: state of the fixed-shift loop (a), (d), (b); see the top of the file. At function scope so the main
+    // loop and the epilogue can use it; the other loop forms leave it unused.
+    float cshift[C::kMTiles][2];    // c_i = m0_i + h, base 2: P = 2^(S scale_log2 - c_i); set by the first tile
+    bool has_keys[C::kMTiles][2];   // a real row that sees a key of [kv_begin, kv_end)
+    float lane_max[C::kMTiles][2];  // (d): largest sum of one tile's P held by this lane
+    float q_max = 0.0f;             // (b): largest |q_i| over the block's rows that see a key
+    float m0_min = 0.0f;            // (b): smallest m0_i over the same rows
+    const float* kn_meta = nullptr;  // (b): kn_meta[t] = largest key norm of the block's tile t
+    int skipped_tiles = 0;
+    bool fixed_shift_used = false;  // true: the epilogue's log-sum-exp uses cshift instead of the row max
+    if constexpr (C::kLoop == kLoopFixedShift) {
+        if (p.skip) kn_meta = p.k_norm + static_cast<int64_t>(blockIdx.y) * p.meta_tiles + kv_begin / kBlockN;
+#pragma unroll
+        for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int row = row0 + warp * C::kWarpRows + mt * 16 + g + 8 * r;
+                int last_key = kv_end - 1;
+                if (p.causal) last_key = min(last_key, row / p.group + shift);
+                has_keys[mt][r] = row < rows_total && last_key >= kv_begin;
+                cshift[mt][r] = 0.0f;
+                lane_max[mt][r] = 0.0f;
+            }
+        }
+        fixed_shift_used = true;
+    }
+    // (b): the first tile at or after `from` that can't be skipped (n_tiles if none); without p.skip, `from`. Every
+    // thread reads the same metadata and block-wide values, so the loop and its barriers stay uniform.
+    auto next_tile = [&](int from) -> int {
+        if (!p.skip) return from;
+        for (int t = from; t < n_tiles; ++t) {
+            if (p.scale_log2 * q_max * kn_meta[t] * kNormMargin <=
+                m0_min + kAnchorHeadroom - static_cast<float>(kSkipLog2 + 2)) {
+                ++skipped_tiles;
+                continue;
+            }
+            return t;
+        }
+        return n_tiles;
+    };
+
+    // ---- main loop over this block's key tiles (change 3: three forms)
+    if constexpr (C::kLoop == kLoopSAhead) {
+        // S is computed one tile ahead: while the softmax of S_t runs, the tensor cores already work on
+        // S_{t+1} = Q K_{t+1}^T (FlashAttention-3's intra-warpgroup overlap, done with mma.sync). K_{t+1} must be
+        // resident during tile t, so it is copied during P V_{t-1}, and V_t during S_{t+1} and the softmax of S_t.
+        // One K and one V buffer, two barriers per tile.
+        float s_cur[C::kMTiles][C::kSTiles][4], s_next[C::kMTiles][C::kSTiles][4];
+        if (n_tiles > 1) src.fetch_pages(next_pages, kv_begin + kBlockN);
+        if (n_tiles > 0) compute_s(s_cur, k_s);  // K_0 landed in the prologue
+        __syncthreads();                          // every warp is done reading K_0
+        if (n_tiles > 1) {
+            src.copy(src.k, k_s, kv_begin + kBlockN, next_pages);
+            cp_async_commit();
+        }
+        for (int t = 0; t < n_tiles; ++t) {
+            const int kv0 = kv_begin + t * kBlockN;
+            cp_async_wait_all();
+            __syncthreads();  // K_{t+1} has landed, and every warp is done reading V_{t-1}
+            src.copy(src.v, v_s, kv0, pages);
+            cp_async_commit();
+#pragma unroll
+            for (int it = 0; it < KVCopy::kIters; ++it) pages[it] = next_pages[it];  // tile t+1
+            if (t + 2 < n_tiles) src.fetch_pages(next_pages, kv0 + 2 * kBlockN);
+            if (warp_has_rows) {
+                mask_s(s_cur, kv0);
+                if (t + 1 < n_tiles) {
+                    // The k-steps of S_{t+1} and slices 0-4 of the softmax of S_t (max, exponentials, sums),
+                    // interleaved. Slices 5-7 (l, O *= alpha) stay next to P V below: ptxas already slides them
+                    // between the P V mma, and moving them here left P V with nothing to overlap (measured).
+                    zero_s(s_next);
+#pragma unroll
+                    for (int kc = 0; kc < kSSteps; ++kc) {
+                        s_step(s_next, k_s, kc);
+#pragma unroll
+                        for (int sl = kc * 5 / kSSteps; sl < (kc + 1) * 5 / kSSteps; ++sl) softmax_slice(s_cur, sl);
+                    }
+                } else {
+#pragma unroll
+                    for (int sl = 0; sl < 5; ++sl) softmax_slice(s_cur, sl);
+                }
+            }
+            cp_async_wait_all();
+            __syncthreads();  // V_t has landed, and every warp is done reading K_{t+1}
+            if (t + 2 < n_tiles) {
+                src.copy(src.k, k_s, kv0 + 2 * kBlockN, next_pages);
+                cp_async_commit();
+            }
+            if (warp_has_rows) {
+#pragma unroll
+                for (int sl = 5; sl < 8; ++sl) softmax_slice(s_cur, sl);
+                pv(s_cur, v_s);
+            }
+#pragma unroll
+            for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+                for (int nt = 0; nt < C::kSTiles; ++nt) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) s_cur[mt][nt][e] = s_next[mt][nt][e];
+                }
+            }
+        }
+    } else if constexpr (C::kLoop == kLoopFixedShift) {
+        // v10: one S in registers, two barriers per computed tile, as in the plain loop. The first tile (K_0 landed in
+        // the prologue) gives the anchors (a); after it, P = 2^(S scale_log2 - c_i) straight from the Q K^T
+        // accumulators, no row max, no alpha, no rescale, and P V adds into O with alpha = 1.
+        float ones[C::kMTiles][2];
+#pragma unroll
+        for (int mt = 0; mt < C::kMTiles; ++mt) ones[mt][0] = ones[mt][1] = 1.0f;
+        int t = 0;
+        bool first = true;
+        while (t < n_tiles) {
+            const int kv0 = kv_begin + t * kBlockN;
+            src.copy(src.v, v_s, kv0, pages);
+            cp_async_commit();
+            float s[C::kMTiles][C::kSTiles][4];
+            if constexpr (C::kQkAcc16) {
+                compute_s16(s, k_s);  // (f)
+            } else {
+                compute_s(s, k_s);
+            }
+            if (warp_has_rows) mask_s(s, kv0);
+            if (first) {
+                // (a): each row's exact max over the first tile (masked keys are -inf; a row with keys sees kv_begin).
+                float my_m0_min = INFINITY;
+                float my_q_max = 0.0f;
+#pragma unroll
+                for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        float m = -INFINITY;
+#pragma unroll
+                        for (int nt = 0; nt < C::kSTiles; ++nt) m = fmaxf(m, fmaxf(s[mt][nt][2 * r], s[mt][nt][2 * r + 1]));
+                        const float m0 = quad_max(m) * p.scale_log2;
+                        cshift[mt][r] = has_keys[mt][r] ? m0 + kAnchorHeadroom : 0.0f;
+                        if (has_keys[mt][r]) {
+                            my_m0_min = fminf(my_m0_min, m0);
+                            if (p.skip) my_q_max = fmaxf(my_q_max, q_norm[mt][r]);
+                        }
+                    }
+                }
+                if (p.skip) {  // (b): block-wide m0_min and q_max, read after the barrier below
+                    my_m0_min = warp_min(my_m0_min);
+                    my_q_max = warp_max(my_q_max);
+                    float* scratch = reinterpret_cast<float*>(smem + C::kScratch);
+                    if (lane == 0) {
+                        scratch[warp] = my_m0_min;
+                        scratch[C::kWarps + warp] = my_q_max;
+                    }
+                }
+            }
+            cp_async_wait_all();
+            __syncthreads();  // V_t has landed, and every warp is done reading K_t (first tile: scratch is written)
+            if (first && p.skip) {
+                const float* scratch = reinterpret_cast<const float*>(smem + C::kScratch);
+                m0_min = scratch[0];
+                q_max = scratch[C::kWarps];
+#pragma unroll
+                for (int w = 1; w < C::kWarps; ++w) {
+                    m0_min = fminf(m0_min, scratch[w]);
+                    q_max = fmaxf(q_max, scratch[C::kWarps + w]);
+                }
+            }
+            const int t_next = next_tile(t + 1);
+            if (t_next < n_tiles) {
+                src.copy(src.k, k_s, kv_begin + t_next * kBlockN, pages);
+                cp_async_commit();
+            }
+            if (warp_has_rows) {
+                float tile_lane_sum[C::kMTiles][2];
+#pragma unroll
+                for (int mt = 0; mt < C::kMTiles; ++mt) tile_lane_sum[mt][0] = tile_lane_sum[mt][1] = 0.0f;
+#pragma unroll
+                for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+                    for (int nt = 0; nt < C::kSTiles; ++nt) {
+#pragma unroll
+                        for (int r = 0; r < 2; ++r) {
+#pragma unroll
+                            for (int e = 0; e < 2; ++e) {
+                                float& x = s[mt][nt][2 * r + e];
+                                x = ex2(fmaf(x, p.scale_log2, -cshift[mt][r]));  // masked: ex2(-inf) = 0
+                                tile_lane_sum[mt][r] += x;
+                            }
+                        }
+                    }
+                }
+#pragma unroll
+                for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        row_sum[mt][r] += tile_lane_sum[mt][r];
+                        lane_max[mt][r] = fmaxf(lane_max[mt][r], tile_lane_sum[mt][r]);  // (d)
+                    }
+                }
+                uint32_t p_frag[C::kMTiles][C::kPKSteps][4];
+                pack_p(s, p_frag);
+                pv_tile<C>(acc, p_frag, ones, v_s, a_row, a_chunk);
+            }
+            cp_async_wait_all();
+            __syncthreads();  // K of tile t_next has landed, and every warp is done reading V_t
+            t = t_next;
+            first = false;
+        }
+        // (d), counted only by forward_with_stats (p.stats is the same for every thread, so the quad shuffles run in
+        // every lane or in none): a row that sees a key needs 4 * 448 * L_i <= 32752 and a finite l_i, else its output
+        // is not trustworthy. NaN fails both comparisons. Lane c = 0 of each quad counts the quad's rows.
+        if (p.stats != nullptr) {
+            int overflowed_rows = 0;
+#pragma unroll
+            for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const float l = quad_sum(row_sum[mt][r]);
+                    const float big = quad_max(lane_max[mt][r]);
+                    const bool ok = l < INFINITY && big <= kLaneSumLimit;
+                    if (has_keys[mt][r] && !ok && c == 0) ++overflowed_rows;
+                }
+            }
+            if (overflowed_rows > 0) atomicAdd(&p.stats[1], overflowed_rows);
+            if (threadIdx.x == 0) {
+                atomicAdd(&p.stats[0], skipped_tiles);
+                atomicAdd(&p.stats[2], 1);
+            }
+        }
+    } else if constexpr (C::kLoop == kLoopPvBehind) {
+        // P_{t-1} V_{t-1} runs while the softmax of S_t does, so the tensor cores work during the softmax. The extra
+        // state is P_{t-1} packed in fp16 with its alpha_{t-1}, and a second V buffer: V_t is copied into buffer
+        // t % 2 while V_{t-1} is read from the other one. Two barriers per tile, as in the plain loop.
+        // At the top of tile t: K_t and V_{t-1} have landed and every warp can see them (the wait and barrier ending
+        // tile t-1, or the prologue for K_0), and every warp is done with V_{t-2}, which buffer t % 2 held.
+        uint32_t p_prev[C::kMTiles][C::kPKSteps][4];  // P_{t-1}, fp16
+        float alpha_prev[C::kMTiles][2];              // alpha_{t-1}: its fold O = alpha_{t-1} O + P_{t-1} V_{t-1}
+        constexpr int kBlocks = D / 32;               // 32-column blocks of P V
+        for (int t = 0; t < n_tiles; ++t) {
+            const int kv0 = kv_begin + t * kBlockN;
+            src.copy(src.v, v_s + (t & 1) * C::kTileBytes, kv0, pages);
+            cp_async_commit();
+            if (t + 1 < n_tiles) src.fetch_pages(next_pages, kv0 + kBlockN);
+            float s[C::kMTiles][C::kSTiles][4];
+            compute_s(s, k_s);
+            __syncthreads();  // every warp is done reading K_t
+            if (t + 1 < n_tiles) {
+                src.copy(src.k, k_s, kv0 + kBlockN, next_pages);
+                cp_async_commit();
+            }
+            if (warp_has_rows) {
+                mask_s(s, kv0);
+                if (t > 0) {
+                    // The column blocks of P_{t-1} V_{t-1} and slices 0-5 of the softmax of S_t, interleaved (slices
+                    // 6-7 are empty: kPvAcc16 folds alpha into P V).
+                    const unsigned char* v_prev = v_s + ((t - 1) & 1) * C::kTileBytes;
+#pragma unroll
+                    for (int j = 0; j < kBlocks; ++j) {
+                        pv_block<C>(acc, p_prev, alpha_prev, v_prev, a_row, a_chunk, j);
+#pragma unroll
+                        for (int sl = j * 6 / kBlocks; sl < (j + 1) * 6 / kBlocks; ++sl) softmax_slice(s, sl);
+                    }
+                } else {
+#pragma unroll
+                    for (int sl = 0; sl < 6; ++sl) softmax_slice(s, sl);
+                }
+                pack_p(s, p_prev);
+#pragma unroll
+                for (int mt = 0; mt < C::kMTiles; ++mt) {
+                    alpha_prev[mt][0] = alpha[mt][0];
+                    alpha_prev[mt][1] = alpha[mt][1];
+                }
+            }
+            cp_async_wait_all();
+            __syncthreads();  // K_{t+1} and V_t have landed; every warp is done with V_{t-1}
+#pragma unroll
+            for (int it = 0; it < KVCopy::kIters; ++it) pages[it] = next_pages[it];
+        }
+        // The last tile's P V (V_{n-1} landed at the last wait and barrier).
+        if (warp_has_rows && n_tiles > 0) {
+            pv_tile<C>(acc, p_prev, alpha_prev, v_s + ((n_tiles - 1) & 1) * C::kTileBytes, a_row, a_chunk);
+        }
+    } else {
+        // One K and one V buffer, two barriers per tile (v4, as in FlashAttention-2): V_t travels while
+        // S = Q K_t^T is computed, K_{t+1} while the softmax and P V_t run. One S in registers.
+        for (int t = 0; t < n_tiles; ++t) {
+            const int kv0 = kv_begin + t * kBlockN;
+            src.copy(src.v, v_s, kv0, pages);
+            cp_async_commit();
+            if (t + 1 < n_tiles) src.fetch_pages(next_pages, kv0 + kBlockN);
+            float s[C::kMTiles][C::kSTiles][4];
+            compute_s(s, k_s);
+            cp_async_wait_all();
+            __syncthreads();  // V_t has landed, and every warp is done reading K_t
+            if (t + 1 < n_tiles) {
+                src.copy(src.k, k_s, kv0 + kBlockN, next_pages);
+                cp_async_commit();
+            }
+            if (warp_has_rows) {
+                mask_s(s, kv0);
+#pragma unroll
+                for (int sl = 0; sl < 8; ++sl) softmax_slice(s, sl);
+                pv(s, v_s);
+            }
+            cp_async_wait_all();
+            __syncthreads();  // K_{t+1} has landed, and every warp is done reading V_t
+#pragma unroll
+            for (int it = 0; it < KVCopy::kIters; ++it) pages[it] = next_pages[it];
+        }
+    }
+
+    // ---- epilogue: O = acc / l (rows with no visible key: 0), times v_scale
+    const bool split_mode = p.num_splits > 1;
+    const int64_t rows_all = static_cast<int64_t>(p.batch) * p.q_heads * p.nq;  // stride between splits
+#pragma unroll
+    for (int mt = 0; mt < C::kMTiles; ++mt) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const float l = quad_sum(row_sum[mt][r]);
+            const int row = row0 + warp * C::kWarpRows + mt * 16 + g + 8 * r;
+            if (row >= rows_total) continue;
+            const int token = row / p.group;
+            const int head = kv_head * p.group + row % p.group;
+            const int64_t row_id = (static_cast<int64_t>(b) * p.q_heads + head) * p.nq + token;
+            const float inv_l = l > 0.0f ? p.v_scale / l : 0.0f;
+            if (split_mode) {
+                // Partial result of this split, fp32, and its log-sum-exp in base 2 (-inf if the row saw no key).
+                float* out = p.o_part + (split * rows_all + row_id) * D;
+#pragma unroll
+                for (int j = 0; j < D / 32; ++j) {
+#pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+                        const float* even = acc[mt][4 * j + 2 * half];
+                        const float* odd = acc[mt][4 * j + 2 * half + 1];
+                        *reinterpret_cast<float4*>(out + 32 * j + 16 * half + 4 * c) =
+                            make_float4(even[2 * r] * inv_l, odd[2 * r] * inv_l, even[2 * r + 1] * inv_l,
+                                        odd[2 * r + 1] * inv_l);
+                    }
+                }
+                if (c == 0) {
+                    p.lse_part[split * rows_all + row_id] =
+                        l > 0.0f ? (fixed_shift_used ? cshift[mt][r] : row_max[mt][r] * p.scale_log2) + __log2f(l)
+                                 : -INFINITY;
+                }
+            } else {
+                __half* out = static_cast<__half*>(p.o) + row_id * D;
+#pragma unroll
+                for (int j = 0; j < D / 32; ++j) {
+#pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+                        const float* even = acc[mt][4 * j + 2 * half];
+                        const float* odd = acc[mt][4 * j + 2 * half + 1];
+                        store_half4(out + 32 * j + 16 * half + 4 * c, even[2 * r] * inv_l, odd[2 * r] * inv_l,
+                                    even[2 * r + 1] * inv_l, odd[2 * r + 1] * inv_l);
+                    }
+                }
+            }
+        }
+    }
+    if (!split_mode) return;
+
+    // ---- v8: the last split of this query tile to finish merges all of them
+    __threadfence();  // this thread's partial results are visible to the whole GPU ...
+    __syncthreads();  // ... for every thread of the block, before the block reports
+    const int tile_id = blockIdx.y * gridDim.x + q_tile;
+    if (threadIdx.x == 0) {
+        const int done_before = atomicAdd(&p.counters[tile_id], 1);
+        *last_flag = done_before == p.num_splits - 1;
+        if (*last_flag) p.counters[tile_id] = 0;  // ready for the next call
+    }
+    __syncthreads();
+    if (!*last_flag) return;
+    __threadfence();
+
+    // One row per warp at a time: the lanes read the splits' lse (2 per lane), then each lane merges D/32 columns.
+    // __ldcg reads from L2: the other blocks' results never were in this SM's L1.
+    constexpr int kCols = D / 32;
+    for (int rl = warp; rl < kBlockM; rl += C::kWarps) {
+        const int row = row0 + rl;
+        if (row >= rows_total) break;
+        const int token = row / p.group;
+        const int head = kv_head * p.group + row % p.group;
+        const int64_t row_id = (static_cast<int64_t>(b) * p.q_heads + head) * p.nq + token;
+        const float lse_a = lane < p.num_splits ? __ldcg(p.lse_part + lane * rows_all + row_id) : -INFINITY;
+        const float lse_b = lane + 32 < p.num_splits ? __ldcg(p.lse_part + (lane + 32) * rows_all + row_id) : -INFINITY;
+        const float big_m = warp_max(fmaxf(lse_a, lse_b));
+        const float w_a = lse_a == -INFINITY ? 0.0f : ex2(lse_a - big_m);
+        const float w_b = lse_b == -INFINITY ? 0.0f : ex2(lse_b - big_m);
+        const float total = warp_sum(w_a + w_b);
+        const float inv_total = total > 0.0f ? 1.0f / total : 0.0f;  // a row that sees no key at all: o = 0
+        float out[kCols] = {};
+        for (int s = 0; s < p.num_splits; ++s) {
+            const float w = __shfl_sync(0xffffffffu, s < 32 ? w_a : w_b, s & 31);
+            if (w == 0.0f) continue;  // the same for every lane: no divergence
+            const float* part = p.o_part + (s * rows_all + row_id) * D + lane * kCols;
+            if constexpr (kCols == 4) {
+                const float4 x = __ldcg(reinterpret_cast<const float4*>(part));
+                out[0] += w * x.x;
+                out[1] += w * x.y;
+                out[2] += w * x.z;
+                out[3] += w * x.w;
+            } else {
+                const float2 x = __ldcg(reinterpret_cast<const float2*>(part));
+                out[0] += w * x.x;
+                out[1] += w * x.y;
+            }
+        }
+        __half* dst = static_cast<__half*>(p.o) + row_id * D + lane * kCols;
+        if constexpr (kCols == 4) {
+            store_half4(dst, out[0] * inv_total, out[1] * inv_total, out[2] * inv_total, out[3] * inv_total);
+        } else {
+            store_half2(dst, out[0] * inv_total, out[1] * inv_total);
+        }
+    }
+}
+
+// v10 (b): the largest key norm of every key tile (square root rounded up), for skipping. One block per key tile of
+// kBlockN keys of one (sequence, KV head); the tiles line up with the attention kernel's (its split ranges start at
+// multiples of kBlockN). Keys >= nk are left out. Thread t reads 16-byte chunks t, t + kThreads, ...: chunk ch is
+// bytes 16 (ch % kChunksPerKey) of key ch / kChunksPerKey, so a key's chunks are consecutive lanes of one warp.
+template <class C>
+__global__ void __launch_bounds__(C::kThreads) myfa_v10_meta_kernel(const Params p) {
+    constexpr int kChunksPerKey = C::kRowBytes / 16;  // 8 (d=128) or 4 (d=64)
+    constexpr int kTileChunks = C::kBlockN * kChunksPerKey;
+    static_assert(kTileChunks % C::kThreads == 0, "every thread loops the same number of times (shuffles)");
+    static_assert(32 % kChunksPerKey == 0, "a key's chunks are lanes of one warp");
+    const int tile = blockIdx.x;
+    const int64_t head = blockIdx.y;  // b * kv_heads + kv_head
+    const unsigned char* k = static_cast<const unsigned char*>(p.k) + head * p.nk * C::D;
+    float key_sq = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kTileChunks / C::kThreads; ++i) {
+        const int chunk = static_cast<int>(threadIdx.x) + i * C::kThreads;
+        const int key = tile * C::kBlockN + chunk / kChunksPerKey;
+        float sq = 0.0f;
+        if (key < p.nk) {
+            const int64_t offset = static_cast<int64_t>(key) * C::D + (chunk % kChunksPerKey) * 16;
+            sq = e4m3x16_sum_sq(*reinterpret_cast<const uint4*>(k + offset));
+        }
+#pragma unroll
+        for (int off = 1; off < kChunksPerKey; off <<= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+        key_sq = fmaxf(key_sq, sq);
+    }
+    __shared__ float warp_sq[C::kWarps];
+    key_sq = warp_max(key_sq);
+    if (threadIdx.x % 32 == 0) warp_sq[threadIdx.x / 32] = key_sq;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int w = 1; w < C::kWarps; ++w) key_sq = fmaxf(key_sq, warp_sq[w]);
+        p.k_norm[head * p.meta_tiles + tile] = __fsqrt_ru(key_sq);
+    }
+}
+
+// ================================================================================================ host side
+
+// v7: tile sizes and register targets, from a sweep on this laptop (2026-11-28, guide section 0.4). fp16 prefill,
+// % of SDPA at N=4096 without / with the causal mask:
+//   d=128: 4 warps x 64 keys, up to 255 registers (2 blocks/SM)  95.8 / 98.0   <- chosen
+//          the same, capped at 168 registers (3 blocks/SM)       93.9 / 95.5   (spills 72 bytes)
+//          4 warps x 32 keys                                     93.5 / 95.6
+//          4 warps x 128 keys                                    80.5 / 83.4
+//          8 warps x 64 keys / x 32 keys                         84.2 / 82.3,  78.5 / 76.9
+//   d=64:  4 warps x 128 keys                                    97.4 / 109.3  <- chosen
+//          4 warps x 64 keys                                     96.4 / 107.8
+// (That sweep was made with fp16 inputs, before the overlap loop; v8 has taken fp8 e4m3 only since.) Decode
+// (kPaged) keeps v3's 64-key tiles.
+//
+// The overlap loop keeps a second S in registers (about 32 more), so every configuration may use up to 255
+// registers: no spills, 2 blocks per SM at most. Paired measurements of the overlap, 2026-11-28, made while v8
+// still took fp16 and bf16 (7 rounds per shape, both builds timed back to back in each round; speedup over the
+// loop without overlap, median range over N = 4096, 8192 and both masks; guide section 0.6):
+//   fp16 / bf16, d=128                                 +0.7 .. +1.2%
+//   fp16 / bf16, d=64                                  +0.4 .. +3.0%
+//   fp8 prefill, d=128 / d=64                          -1.8 .. +0.6% / -0.6 .. -2.7%
+// Two other ideas were measured and removed: widening fp8 V once per block into an fp16 copy, and double K and V
+// buffers (one barrier per tile). Alone, no gain beyond the run-to-run spread; together with the overlap, 56-64
+// KiB per block left 1 block per SM: 13-31% slower prefill, 44-55% slower decode at d=128.
+//
+// v9: the configuration of each case. Cfg's arguments after D: warps per block, m16 tiles of query rows per warp,
+// keys per tile, paged cache, register floor (255: 2 blocks of 4 warps per SM; 168: 3; 128: 4), main-loop form, Q in
+// registers, fp16 P V accumulation. Prefill d=128 non-causal: the configuration measured fastest so far (1.39x
+// v8_unified, top of the file). The other prefill cases: v8_unified's tiles plus change 1, to be confirmed with
+// tune_v9.py. Decode: v8_unified's configuration, unchanged (memory-bound, a few query rows per block).
+template <bool kPaged, int D, bool kCausal>
+struct Tiles {
+    using Decode = Cfg<D, 4, 1, 64, true, 255, kLoopSAhead, true, false>;
+    // v10: prefill uses the fixed-shift loop with v9's tiles (the causal and d=64 ones in their plain-loop form).
+    using Prefill128 = Cfg<128, 4, 2, 32, false, 255, kLoopFixedShift, false, true, true>;
+    using Prefill128Causal = Cfg<128, 4, 1, 64, false, 255, kLoopFixedShift, true, true, true>;
+    using Prefill64 = Cfg<64, 4, 1, 128, false, 255, kLoopFixedShift, true, true, true>;
+    using C = std::conditional_t<
+        kPaged, Decode, std::conditional_t<D == 64, Prefill64, std::conditional_t<kCausal, Prefill128Causal, Prefill128>>>;
+};
+
+// FlashAttention-2's split heuristic: no split if the blocks already fill the GPU; otherwise the smallest number
+// of splits whose last wave is at least 85% as full as the best choice.
+int choose_splits(int64_t blocks, int slots, int key_tiles) {
+    if (blocks >= 0.8 * slots) return 1;
+    const int max_splits = std::min({kMaxSplits, slots, std::max(key_tiles, 1)});
+    auto ceil_div = [](int a, int b) { return (a + b - 1) / b; };
+    auto eligible = [&](int s) { return s == 1 || ceil_div(key_tiles, s) != ceil_div(key_tiles, s - 1); };
+    std::vector<float> efficiency(max_splits + 1, 0.0f);
+    float best = 0.0f;
+    for (int s = 1; s <= max_splits; ++s) {
+        if (!eligible(s)) continue;
+        const float waves = static_cast<float>(blocks * s) / slots;
+        efficiency[s] = waves / std::ceil(waves);
+        best = std::max(best, efficiency[s]);
+    }
+    for (int s = 1; s <= max_splits; ++s) {
+        if (eligible(s) && efficiency[s] >= 0.85f * best) return s;
+    }
+    return 1;
+}
+
+// One counter per (query tile, b, kv head), kept at 0 between calls by the merging block. Allocated once per
+// device and grown when needed. Calls on two streams at the same time would share them: don't.
+int* split_counters(int64_t count, const torch::Device& device) {
+    static std::vector<torch::Tensor> per_device(64);
+    auto& buf = per_device.at(device.index());
+    if (!buf.defined() || buf.numel() < count) {
+        buf = torch::zeros({std::max<int64_t>(count, 4096)}, torch::dtype(torch::kInt32).device(device));
+    }
+    return buf.data_ptr<int>();
+}
+
+template <bool kPaged, int D, bool kCausal>
+void run(Params p, int max_keys, const torch::Tensor& q, int num_splits) {
+    using C = typename Tiles<kPaged, D, kCausal>::C;
+    const int q_tiles = (p.nq * p.group + C::kBlockM - 1) / C::kBlockM;
+    const int64_t blocks = static_cast<int64_t>(q_tiles) * p.batch * p.kv_heads;
+    TORCH_CHECK(static_cast<int64_t>(p.batch) * p.kv_heads <= kMaxGrid, "B * Hkv must be <= ", kMaxGrid);
+    if (num_splits <= 0) {
+        const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+        num_splits = choose_splits(blocks, sms * C::kMinBlocks, (max_keys + C::kBlockN - 1) / C::kBlockN);
+    }
+    p.num_splits = std::min(num_splits, kMaxSplits);
+
+    torch::Tensor o_part, lse_part;
+    if (p.num_splits > 1) {
+        const auto f32 = q.options().dtype(torch::kFloat32);
+        const int64_t rows_all = static_cast<int64_t>(p.batch) * p.q_heads * p.nq;
+        o_part = torch::empty({p.num_splits, rows_all, D}, f32);
+        lse_part = torch::empty({p.num_splits, rows_all}, f32);
+        p.o_part = o_part.data_ptr<float>();
+        p.lse_part = lse_part.data_ptr<float>();
+        p.counters = split_counters(blocks, q.device());
+    }
+    // v10 (b): the key norms, only when skipping, on the same stream just before the attention kernel. The tensor is
+    // freed when run() returns; the caching allocator only reuses its memory for work queued after both kernels.
+    torch::Tensor k_norm;
+    if constexpr (C::kLoop == kLoopFixedShift) {
+        p.meta_tiles = (p.nk + C::kBlockN - 1) / C::kBlockN;
+        if (p.skip && p.meta_tiles > 0) {
+            k_norm = torch::empty({static_cast<int64_t>(p.batch) * p.kv_heads * p.meta_tiles},
+                                  q.options().dtype(torch::kFloat32));
+            p.k_norm = k_norm.data_ptr<float>();
+            const dim3 meta_grid(p.meta_tiles, p.batch * p.kv_heads);
+            myfa_v10_meta_kernel<C><<<meta_grid, C::kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(p);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        } else {
+            p.skip = false;
+        }
+    }
+    auto kernel = &myfa_v10_kernel<C>;
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, C::kSmemBytes));
+    const dim3 grid(q_tiles, p.batch * p.kv_heads, p.num_splits);
+    kernel<<<grid, C::kThreads, C::kSmemBytes, at::cuda::getCurrentCUDAStream()>>>(p);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// Prefill picks its configuration from the head dimension and the mask; decode has one configuration.
+template <bool kPaged>
+void run_for_head_dim(const Params& p, int max_keys, const torch::Tensor& q, int num_splits, int64_t d) {
+    if constexpr (kPaged) {
+        if (d == 64) {
+            run<true, 64, false>(p, max_keys, q, num_splits);
+        } else {
+            run<true, 128, false>(p, max_keys, q, num_splits);
+        }
+    } else if (d == 64) {
+        if (p.causal) {
+            run<false, 64, true>(p, max_keys, q, num_splits);
+        } else {
+            run<false, 64, false>(p, max_keys, q, num_splits);
+        }
+    } else if (p.causal) {
+        run<false, 128, true>(p, max_keys, q, num_splits);
+    } else {
+        run<false, 128, false>(p, max_keys, q, num_splits);
+    }
+}
+
+// The only input type of v8. The message names the other types so that every rejection explains itself.
+void check_e4m3(const torch::Tensor& t, const char* name) {
+    TORCH_CHECK(t.scalar_type() == torch::kFloat8_e4m3fn, name,
+                " must be float8_e4m3fn: v8_unified takes fp8 e4m3 only (no fp16, bf16, fp32 or e5m2), got ",
+                t.scalar_type());
+}
+
+Params base_params(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v, torch::Tensor& o) {
+    Params p{};
+    p.q = q.data_ptr();
+    p.k = k.data_ptr();
+    p.v = v.data_ptr();
+    p.o = o.data_ptr();
+    p.num_splits = 1;
+    p.v_scale = 1.0f;
+    return p;
+}
+
+}  // namespace
+
+torch::Tensor forward_impl(torch::Tensor q, torch::Tensor k, torch::Tensor v, bool causal, int* stats, bool skip) {
+    check_e4m3(q, "q");
+    check_e4m3(k, "k");
+    check_e4m3(v, "v");
+    for (const auto& t : {q, k, v}) {
+        TORCH_CHECK(t.is_cuda(), "q, k, v must be CUDA tensors");
+        TORCH_CHECK(t.dim() == 4 && t.is_contiguous(), "q, k, v must be contiguous [B, H, N, d]");
+        // 16-byte copies (cp.async and the v10 metadata kernel) need 16-byte aligned rows.
+        TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, "q, k, v must be 16-byte aligned");
+    }
+    TORCH_CHECK(v.sizes() == k.sizes(), "k and v must have the same shape");
+    TORCH_CHECK(k.size(0) == q.size(0) && k.size(2) == q.size(2) && k.size(3) == q.size(3),
+                "q [B, Hq, N, d] and k, v [B, Hkv, N, d] must agree on B, N and d");
+    TORCH_CHECK(k.size(1) > 0 && q.size(1) % k.size(1) == 0, "Hq must be a multiple of Hkv");
+    TORCH_CHECK(q.size(3) == 64 || q.size(3) == 128, "head dimension must be 64 or 128, got ", q.size(3));
+    const at::cuda::OptionalCUDAGuard device_guard(q.device());
+
+    auto o = torch::empty_like(q, q.options().dtype(torch::kHalf));
+    if (o.numel() == 0) return o;
+    Params p = base_params(q, k, v, o);
+    p.batch = static_cast<int>(q.size(0));
+    p.q_heads = static_cast<int>(q.size(1));
+    p.kv_heads = static_cast<int>(k.size(1));
+    p.group = p.q_heads / p.kv_heads;
+    p.nq = static_cast<int>(q.size(2));
+    p.nk = p.nq;
+    p.page_size = 1;
+    p.scale_log2 = kLog2e / std::sqrt(static_cast<float>(q.size(3)));
+    p.causal = causal;
+    p.stats = stats;
+    p.skip = skip;
+    run_for_head_dim<false>(p, p.nk, q, 0, q.size(3));
+    return o;
+}
+
+torch::Tensor forward(torch::Tensor q, torch::Tensor k, torch::Tensor v, bool causal) {
+    return forward_impl(q, k, v, causal, nullptr, false);
+}
+
+// v10: forward, plus the counters of the new softmax, int32 summed over the blocks of the call: [tiles skipped by (b),
+// rows that failed the overflow check (d) (their output is not trustworthy), blocks]. skip=True turns on (b) (one extra
+// pass over K).
+std::tuple<torch::Tensor, torch::Tensor> forward_with_stats(torch::Tensor q, torch::Tensor k, torch::Tensor v,
+                                                            bool causal, bool skip) {
+    TORCH_CHECK(q.is_cuda(), "q, k, v must be CUDA tensors");
+    auto stats = torch::zeros({3}, q.options().dtype(torch::kInt32));
+    auto o = forward_impl(q, k, v, causal, stats.data_ptr<int>(), skip);
+    return {o, stats};
+}
+
+torch::Tensor decode(torch::Tensor q, torch::Tensor k_cache, torch::Tensor v_cache, torch::Tensor block_table,
+                     torch::Tensor seq_lens, int64_t num_splits, double k_scale, double v_scale, double q_scale) {
+    check_e4m3(q, "q");
+    check_e4m3(k_cache, "k_cache");
+    check_e4m3(v_cache, "v_cache");
+    for (const auto& t : {q, k_cache, v_cache, block_table, seq_lens}) {
+        TORCH_CHECK(t.is_cuda() && t.is_contiguous(), "all inputs must be contiguous CUDA tensors");
+    }
+    TORCH_CHECK(q.dim() == 3 || q.dim() == 4, "q must be [B, Hq, d] or [B, Hq, Nq, d], got ", q.sizes());
+    TORCH_CHECK(k_cache.dim() == 4 && v_cache.sizes() == k_cache.sizes(),
+                "k_cache and v_cache must be [num_pages, page_size, Hkv, d], the same shape");
+    const int64_t batch = q.size(0);
+    const int64_t d = q.size(-1);
+    TORCH_CHECK(d == 64 || d == 128, "head dimension must be 64 or 128, got ", d);
+    TORCH_CHECK(k_cache.size(3) == d, "q and the cache must have the same head dimension");
+    TORCH_CHECK(block_table.scalar_type() == torch::kInt32 && block_table.dim() == 2 && block_table.size(0) == batch,
+                "block_table must be int32 [B, max_pages]");
+    TORCH_CHECK(seq_lens.scalar_type() == torch::kInt32 && seq_lens.dim() == 1 && seq_lens.size(0) == batch,
+                "seq_lens must be int32 [B]");
+    TORCH_CHECK(k_cache.size(2) > 0 && q.size(1) % k_cache.size(2) == 0, "Hq must be a multiple of Hkv");
+    const at::cuda::OptionalCUDAGuard device_guard(q.device());
+
+    auto o = torch::empty_like(q, q.options().dtype(torch::kHalf));
+    if (o.numel() == 0) return o;
+    Params p = base_params(q, k_cache, v_cache, o);
+    p.block_table = block_table.data_ptr<int>();
+    p.seq_lens = seq_lens.data_ptr<int>();
+    p.batch = static_cast<int>(batch);
+    p.q_heads = static_cast<int>(q.size(1));
+    p.kv_heads = static_cast<int>(k_cache.size(2));
+    p.group = p.q_heads / p.kv_heads;
+    p.nq = q.dim() == 4 ? static_cast<int>(q.size(2)) : 1;
+    p.nk = 0;
+    p.max_pages = static_cast<int>(block_table.size(1));
+    p.page_size = static_cast<int>(k_cache.size(1));
+    p.scale_log2 = static_cast<float>(q_scale * k_scale) * kLog2e / std::sqrt(static_cast<float>(d));
+    p.v_scale = static_cast<float>(v_scale);
+    p.causal = true;  // the new tokens are the last nq of each sequence; for nq = 1 every key is visible
+    // Longest possible sequence, from the block table's width: no device-to-host copy of seq_lens.
+    const int max_keys = static_cast<int>(std::min<int64_t>(block_table.size(1) * k_cache.size(1), INT32_MAX));
+    const int splits = static_cast<int>(num_splits);
+
+    run_for_head_dim<true>(p, max_keys, q, splits, d);
+    return o;
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    // bench.py and test_flash.py read this to give v8 fp8 inputs.
+    m.attr("INPUT_DTYPE") = "fp8_e4m3";
+    m.def("forward", &forward,
+          "v10_newsoft prefill, fp8 e4m3: forward(q [B, Hq, N, d], k, v [B, Hkv, N, d], causal) -> o (fp16)",
+          py::arg("q"), py::arg("k"), py::arg("v"), py::arg("causal"));
+    m.def("forward_with_stats", &forward_with_stats,
+          "forward, plus int32 [tiles skipped, rows that failed the overflow check, blocks]; "
+          "skip=True skips key tiles that provably contribute nothing (an extra pass over K)",
+          py::arg("q"), py::arg("k"), py::arg("v"), py::arg("causal"), py::arg("skip") = false);
+    m.def("decode", &decode,
+          "v10_newsoft decode, fp8 e4m3: decode(q [B, Hq, d] or [B, Hq, Nq, d], k_cache, v_cache [pages, page_size, "
+          "Hkv, d], block_table [B, max_pages] int32, seq_lens [B] int32, num_splits (0: automatic), k_scale, v_scale, "
+          "q_scale) -> o (fp16)",
+          py::arg("q"), py::arg("k_cache"), py::arg("v_cache"), py::arg("block_table"), py::arg("seq_lens"),
+          py::arg("num_splits") = 0, py::arg("k_scale") = 1.0, py::arg("v_scale") = 1.0, py::arg("q_scale") = 1.0);
+}

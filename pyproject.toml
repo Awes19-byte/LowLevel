@@ -1,0 +1,64 @@
+[project]
+name = "lowlevel-llm-course"
+version = "0.1.0"
+description = "Runnable code for the LLM inference (Lesson_*) and training (Training/T*) courses, and CUDA kernels (Problem/)"
+readme = "RESOURCES.md"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    # Training track (Training/T*): PyTorch + Triton kernels, torch.distributed (gloo/NCCL), torch.compile.
+    # torch's CUDA 13 build comes from the PyTorch index configured below (pip: see the note at the end).
+    "torch>=2.13",
+    "triton>=3.7; sys_platform == 'linux'",
+    # CUDA C++ kernels (Problem/): the CUDA 13 compiler and headers torch was built with. The system
+    # nvcc is 12.4, and torch.utils.cpp_extension refuses a CUDA major-version mismatch. The version
+    # follows torch's own cuda-toolkit pin; CUDA_HOME is .venv/lib/python3.*/site-packages/nvidia/cu13.
+    "cuda-toolkit[nvcc,cccl,crt,nvvm,cudart]; sys_platform == 'linux'",
+    # Required by torch.utils.cpp_extension.load / load_inline (JIT builds).
+    "ninja>=1.11",
+    "numpy>=1.26",
+    # Inference track (Lesson_1..9): JAX + Pallas on GPU, HLO tooling.
+    "jax[cuda12]>=0.5.1; sys_platform == 'linux'",
+    "jax>=0.5.1; sys_platform != 'linux'",
+    # Real-model measurements (Lesson_1, Lesson_7: AutoModelForCausalLM / AutoTokenizer, safetensors headers).
+    "transformers>=5.15",
+    "huggingface-hub>=1.27",
+    "safetensors>=0.8",
+    "accelerate>=1.6",
+    # Plots (Lesson_2 roofline) and the hands-on test suites.
+    "matplotlib>=3.10",
+    "pytest>=7.4",
+]
+
+[project.optional-dependencies]
+# Course-building tools (screenshot tiling); not needed to run the lessons' code.
+tools = ["pillow>=10.0"]
+
+# ---------------------------------------------------------------- uv ---------
+# `uv sync` installs everything into .venv, pulling torch from the CUDA 13 index on Linux.
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu130", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+# -------------------------------------------------------------- pytest -------
+[tool.pytest.ini_options]
+testpaths = ["Training"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning"]
+
+# ----------------------------------------------------------- packaging -------
+# Not an installable package: `pip install -e .` only installs the dependencies.
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = []
+
+# pip users: pip install -e . --extra-index-url https://download.pytorch.org/whl/cu130
